@@ -12,15 +12,25 @@ using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
+
+[assembly: AssemblyVersion(Setup.Version + ".0")]
+[assembly: AssemblyFileVersion(Setup.Version + ".0")]
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 internal static class Setup
 {
     private const string Title = "Amnezia Live";
     private const string ServiceName = "AmneziaLiveRoutes";
     private const string ServiceExe = ServiceName + ".exe";
+    private const string EditorExe = "AmneziaLive.exe";
+    private const string SetupExe = "AmneziaLiveSetup.exe";
+    internal const string Version = "1.4.0";
+    private const string UninstallParent = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     private const string ManifestName = ".amnezia-live-manifest";
     private const string PayloadName = "AmneziaLive.Payload.zip";
+    private const string CompanionName = "AmneziaLive.Uninstall.exe";
     private static readonly SecurityIdentifier Administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
     private static readonly SecurityIdentifier SystemAccount = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
     private static readonly SecurityIdentifier Users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
@@ -36,7 +46,8 @@ internal static class Setup
         Files = 7,
         Service = 8,
         Start = 9,
-        Cleanup = 10
+        Cleanup = 10,
+        Reboot = 3010
     }
 
     private sealed class SetupException : Exception
@@ -53,16 +64,6 @@ internal static class Setup
     {
         internal readonly Dictionary<string, ZipArchiveEntry> Files = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
         internal readonly List<string> Directories = new List<string>();
-
-        internal string Manifest()
-        {
-            var paths = new List<string>(Files.Keys);
-            paths.Sort(StringComparer.OrdinalIgnoreCase);
-            var manifest = new StringBuilder(PayloadDigest.Sha256).Append('\n');
-            foreach (string path in paths)
-                manifest.Append(path).Append('\n');
-            return manifest.ToString();
-        }
     }
 
     [STAThread]
@@ -72,6 +73,7 @@ internal static class Setup
         bool uninstall = false;
         bool quietSeen = false;
         string expectedOwner = null;
+        bool reboot = false;
         try
         {
             for (int i = 0; i < args.Length; i++)
@@ -85,6 +87,9 @@ internal static class Setup
                 else
                     throw new SetupException(Result.Usage, "Допустимые параметры: [--uninstall] [--quiet].");
             }
+#if UNINSTALL_ONLY
+            uninstall = true;
+#endif
 
             using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
             {
@@ -102,15 +107,16 @@ internal static class Setup
                     catch (AbandonedMutexException) { acquired = true; }
                     if (!acquired)
                         throw new SetupException(Result.Conflict, "Установка или удаление Amnezia Live уже выполняется.");
-                    try { Run(uninstall, owner); }
+                    try { reboot = Run(uninstall, identity); }
                     finally { mutex.ReleaseMutex(); }
                 }
             }
 
             if (!quiet)
-                MessageBox.Show(uninstall ? "Amnezia Live удалена." : "Amnezia Live установлена. Служба маршрутов запущена.",
+                MessageBox.Show(uninstall ? (reboot ? "Amnezia Live удалена. Перезагрузите Windows для завершения удаления файлов." :
+                    "Amnezia Live удалена.") : "Amnezia Live установлена. Служба маршрутов запущена.",
                     Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return (int)Result.Success;
+            return (int)(reboot ? Result.Reboot : Result.Success);
         }
         catch (Exception error)
         {
@@ -147,11 +153,21 @@ internal static class Setup
         }
     }
 
-    private static void Run(bool uninstall, string owner)
+    private static bool Run(bool uninstall, WindowsIdentity identity)
     {
         string root = Path.Combine(ProgramFiles(), Title);
         CheckPath(Path.GetDirectoryName(root), true, false);
-        string image = "\"" + Path.Combine(root, ServiceExe) + "\" " + owner;
+        string image = "\"" + Path.Combine(root, ServiceExe) + "\" " + identity.User.Value;
+        if (uninstall)
+        {
+            using (ServiceHandle manager = Native.OpenSCManager(null, null, 1u))
+            {
+                if (manager.IsInvalid)
+                    throw ServiceError(Result.Service, "Не удалось открыть диспетчер служб");
+                using (var integration = new Integration(root, identity))
+                    return Uninstall(manager, root, image, integration);
+            }
+        }
         using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream(PayloadName))
         {
             if (resource == null || Hash(resource) != PayloadDigest.Sha256)
@@ -162,14 +178,18 @@ internal static class Setup
                 using (var archive = new ZipArchive(resource, ZipArchiveMode.Read))
                 {
                     Payload payload = ReadPayload(archive, root);
-                    using (ServiceHandle manager = Native.OpenSCManager(null, null, uninstall ? 1u : 3u))
+                    using (ServiceHandle manager = Native.OpenSCManager(null, null, 3u))
                     {
                         if (manager.IsInvalid)
                             throw ServiceError(Result.Service, "Не удалось открыть диспетчер служб");
-                        if (uninstall)
-                            Uninstall(manager, root, image, payload);
-                        else
-                            Install(manager, root, image, payload);
+                        using (var integration = new Integration(root, identity))
+                        {
+                            if (CheckPath(root, true, true))
+                                Upgrade(manager, root, image, payload, integration);
+                            else
+                                Install(manager, root, image, payload, integration);
+                            return false;
+                        }
                     }
                 }
             }
@@ -182,7 +202,12 @@ internal static class Setup
 
     private static string ProgramFiles()
     {
-        Guid folder = new Guid("6D809377-6AF0-444B-8957-A3773F02200E");
+        return KnownFolder("6D809377-6AF0-444B-8957-A3773F02200E");
+    }
+
+    private static string KnownFolder(string id)
+    {
+        Guid folder = new Guid(id);
         IntPtr path;
         int status = Native.SHGetKnownFolderPath(ref folder, 0, IntPtr.Zero, out path);
         try
@@ -197,6 +222,17 @@ internal static class Setup
     {
         using (var digest = SHA256.Create())
             return BitConverter.ToString(digest.ComputeHash(stream)).Replace("-", "");
+    }
+
+    private static string HashFile(string path)
+    {
+        using (Stream stream = File.OpenRead(path))
+            return Hash(stream);
+    }
+
+    private static bool IsDigest(string value)
+    {
+        return value != null && value.Length == 64 && value.Trim("0123456789ABCDEF".ToCharArray()).Length == 0;
     }
 
     private static Payload ReadPayload(ZipArchive archive, string root)
@@ -230,7 +266,7 @@ internal static class Setup
             }
             string absolute = Path.GetFullPath(Path.Combine(root, relative));
             if (!absolute.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase) ||
-                String.Equals(relative, ManifestName, StringComparison.OrdinalIgnoreCase) || !entries.Add(relative))
+                IsReserved(parts[0]) || !entries.Add(relative))
                 throw new SetupException(Result.Payload, "Недопустимый или повторяющийся путь в архиве: " + entry.FullName);
             if (!directory)
             {
@@ -239,10 +275,16 @@ internal static class Setup
                 payload.Files.Add(relative, entry);
             }
         }
-        if (!payload.Files.ContainsKey("AmneziaLive.exe") || !payload.Files.ContainsKey(ServiceExe) ||
+        if (!payload.Files.ContainsKey(EditorExe) || !payload.Files.ContainsKey(ServiceExe) ||
             !directories.ContainsKey("_internal"))
             throw new SetupException(Result.Payload, "В архиве отсутствуют AmneziaLive.exe, AmneziaLiveRoutes.exe или _internal.");
         return payload;
+    }
+
+    private static bool IsReserved(string part)
+    {
+        return String.Equals(part, ManifestName, StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(part, SetupExe, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void ValidatePart(string part)
@@ -328,61 +370,591 @@ internal static class Setup
         finally { pinned.Free(); }
     }
 
-    private static void Install(ServiceHandle manager, string root, string image, Payload payload)
+    private static void CreateManagedDirectory(string path)
     {
-        if (CheckPath(root, true, true))
-            throw new SetupException(Result.Conflict, "Папка установки уже существует: " + root);
+        Directory.CreateDirectory(path, ProtectedDirectory());
+    }
+
+    private static FileStream CreateManagedFile(string path)
+    {
+        var acl = new FileSecurity();
+        acl.SetOwner(Administrators);
+        acl.SetAccessRuleProtection(true, false);
+        acl.AddAccessRule(new FileSystemAccessRule(Administrators, FileSystemRights.FullControl, AccessControlType.Allow));
+        acl.AddAccessRule(new FileSystemAccessRule(SystemAccount, FileSystemRights.FullControl, AccessControlType.Allow));
+        acl.AddAccessRule(new FileSystemAccessRule(Users, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+        return new FileStream(path, FileMode.CreateNew, FileSystemRights.Write, FileShare.None, 4096, FileOptions.None, acl);
+    }
+
+    private sealed class Integration : IDisposable
+    {
+        private const string UnownedShortcut = "";
+        private readonly string root;
+        private readonly string owner;
+        private readonly IntPtr token;
+        private readonly string command;
+
+        internal Integration(string root, WindowsIdentity identity)
+        {
+            this.root = root;
+            owner = identity.User.Value;
+            command = "\"" + Path.Combine(root, SetupExe) + "\" --uninstall";
+            // The Programs folder is user-controlled. Its filesystem operations run
+            // with a restricted copy of the account token, including direct UAC launches.
+            if (!Native.CreateRestrictedToken(identity.Token, 5, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out token))
+                throw ServiceError(Result.Owner, "Не удалось ограничить права для работы с меню «Пуск»");
+        }
+
+        public void Dispose()
+        {
+            Native.CloseHandle(token);
+        }
+
+        private static RegistryKey OpenParent(bool writable)
+        {
+            using (RegistryKey machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            {
+                RegistryKey key = machine.OpenSubKey(UninstallParent, writable);
+                if (key == null)
+                    throw new SetupException(Result.Files, "Не удалось открыть раздел приложений Windows.");
+                return key;
+            }
+        }
+
+        internal void RequireUnregistered()
+        {
+            using (RegistryKey parent = OpenParent(false))
+            using (RegistryKey key = parent.OpenSubKey(ServiceName))
+            {
+                if (key != null)
+                    throw new SetupException(Result.Conflict, "В списке приложений Windows уже есть запись Amnezia Live.");
+            }
+        }
+
+        internal void RequireShortcutVacant()
+        {
+            using (WindowsIdentity.Impersonate(token))
+            {
+                if (CheckPath(ShortcutPath(), false, true))
+                    throw new SetupException(Result.Conflict, "В меню «Пуск» уже есть ярлык с именем Amnezia Live.");
+            }
+        }
+
+        private string ShortcutPath()
+        {
+            string programs = KnownFolder("A77F5D77-2E2B-44C3-A6A2-ABA601054A51");
+            CheckPath(programs, true, false);
+            return Path.Combine(programs, Title + ".lnk");
+        }
+
+        private byte[] ShortcutBytes(string staging)
+        {
+            // COM writes only to protected staging. Copy the serialized link with
+            // CreateNew under the restricted token so an existing link is preserved.
+            string temp = Path.Combine(staging, "shortcut.lnk");
+            Guid shellLink = new Guid("00021401-0000-0000-C000-000000000046");
+            Guid factoryId = typeof(Native.ClassFactory).GUID;
+            Native.ClassFactory factory;
+            // Get the class directly from the System32 server instead of consulting COM registration.
+            Marshal.ThrowExceptionForHR(Native.ShellGetClassObject(ref shellLink, ref factoryId, out factory));
+            try
+            {
+                Guid linkId = typeof(Native.ShellLink).GUID;
+                object link;
+                factory.CreateInstance(IntPtr.Zero, ref linkId, out link);
+                try
+                {
+                    var shell = (Native.ShellLink)link;
+                    shell.SetPath(Path.Combine(root, EditorExe));
+                    shell.SetWorkingDirectory(root);
+                    ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(temp, false);
+                    return File.ReadAllBytes(temp);
+                }
+                finally { Marshal.FinalReleaseComObject(link); }
+            }
+            finally
+            {
+                Marshal.FinalReleaseComObject(factory);
+                RemoveFile(temp);
+            }
+        }
+
+        private bool ExistingShortcut(string path, bool preserveExisting)
+        {
+            try { return CheckPath(path, false, true); }
+            catch (SetupException error)
+            {
+                if (preserveExisting && error.Result == Result.Conflict)
+                    return true;
+                throw;
+            }
+        }
+
+        private string AddShortcut(string staging, bool preserveExisting)
+        {
+            using (WindowsIdentity.Impersonate(token))
+            {
+                if (ExistingShortcut(ShortcutPath(), preserveExisting))
+                {
+                    if (preserveExisting)
+                        return UnownedShortcut;
+                    throw new SetupException(Result.Conflict, "В меню «Пуск» уже есть ярлык с именем Amnezia Live.");
+                }
+            }
+            byte[] buffer = ShortcutBytes(staging);
+            using (WindowsIdentity.Impersonate(token))
+            {
+                string shortcut = ShortcutPath();
+                if (ExistingShortcut(shortcut, preserveExisting))
+                {
+                    if (preserveExisting)
+                        return UnownedShortcut;
+                    throw new SetupException(Result.Conflict, "В меню «Пуск» уже есть ярлык с именем Amnezia Live.");
+                }
+                bool created = false;
+                try
+                {
+                    using (var output = new FileStream(shortcut, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        created = true;
+                        output.Write(buffer, 0, buffer.Length);
+                    }
+                }
+                catch
+                {
+                    if (created)
+                        RemoveFile(shortcut);
+                    throw;
+                }
+            }
+            using (var stream = new MemoryStream(buffer))
+                return Hash(stream);
+        }
+
+        internal void Register(string staging, bool preserveExisting, bool createShortcut = true)
+        {
+            string fingerprint = createShortcut ? AddShortcut(staging, preserveExisting) : UnownedShortcut;
+            try
+            {
+                using (RegistryKey parent = OpenParent(true))
+                {
+                    RequireUnregistered();
+                    using (RegistryKey key = parent.CreateSubKey(ServiceName))
+                    {
+                        try
+                        {
+                            key.SetValue("DisplayName", Title);
+                            key.SetValue("DisplayVersion", Version);
+                            key.SetValue("DisplayIcon", Path.Combine(root, EditorExe));
+                            key.SetValue("InstallLocation", root);
+                            key.SetValue("UninstallString", command);
+                            key.SetValue("QuietUninstallString", command + " --quiet");
+                            key.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                            key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                            key.SetValue("OwnerSid", owner);
+                            key.SetValue("ShortcutSha256", fingerprint);
+                            key.SetValue("ManifestSha256", HashFile(Path.Combine(root, ManifestName)));
+                            key.SetValue("UninstallerSha256", HashFile(Path.Combine(root, SetupExe)));
+                        }
+                        catch
+                        {
+                            key.Close();
+                            parent.DeleteSubKey(ServiceName, false);
+                            throw;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                RemoveShortcut(fingerprint);
+                throw;
+            }
+        }
+
+        private static string ReadDigest(RegistryKey key, string name)
+        {
+            string digest = key.GetValue(name) as string;
+            if (!IsDigest(digest))
+                throw new SetupException(Result.Conflict, "Отсутствует контрольная сумма в записи Amnezia Live: " + name);
+            return digest;
+        }
+
+        private static string ReadShortcutDigest(RegistryKey key)
+        {
+            return String.Equals(key.GetValue("ShortcutSha256") as string, UnownedShortcut, StringComparison.Ordinal) ?
+                UnownedShortcut : ReadDigest(key, "ShortcutSha256");
+        }
+
+        private void VerifyRegistration(RegistryKey key)
+        {
+            if (key == null || key.SubKeyCount != 0 ||
+                !String.Equals(key.GetValue("OwnerSid") as string, owner, StringComparison.Ordinal) ||
+                !String.Equals(key.GetValue("UninstallString") as string, command, StringComparison.Ordinal) ||
+                !String.Equals(key.GetValue("InstallLocation") as string, root, StringComparison.Ordinal) ||
+                !String.Equals(key.GetValue("DisplayVersion") as string, Version, StringComparison.Ordinal))
+                throw new SetupException(Result.Conflict, "Запись Amnezia Live в списке приложений Windows не совпадает с установкой.");
+        }
+
+        internal void VerifyRegistration()
+        {
+            using (RegistryKey parent = OpenParent(true))
+            using (RegistryKey key = parent.OpenSubKey(ServiceName))
+            {
+                VerifyRegistration(key);
+                foreach (var entry in new[] { Tuple.Create(ManifestName, "ManifestSha256"), Tuple.Create(SetupExe, "UninstallerSha256") })
+                {
+                    string path = Path.Combine(root, entry.Item1);
+                    VerifyManaged(path, false);
+                    if (HashFile(path) != ReadDigest(key, entry.Item2))
+                        throw new SetupException(Result.Conflict, "Изменён защищённый файл установки: " + path);
+                }
+                ReadShortcutDigest(key);
+            }
+        }
+
+        internal void RemoveShortcut(string digest)
+        {
+            if (digest == UnownedShortcut)
+                return;
+            using (WindowsIdentity.Impersonate(token))
+            {
+                string path;
+                try
+                {
+                    path = ShortcutPath();
+                    if (!CheckPath(path, false, true))
+                        return;
+                }
+                catch (DirectoryNotFoundException) { return; }
+                catch (SetupException error)
+                {
+                    if (error.Result == Result.Conflict)
+                        return;
+                    throw;
+                }
+                using (Stream input = File.OpenRead(path))
+                {
+                    // Preserve the user's replacement shortcut, including very large files.
+                    if (input.Length > 65536 || Hash(input) != digest)
+                        return;
+                }
+                RemoveFile(path);
+            }
+        }
+
+        internal string Unregister()
+        {
+            using (RegistryKey parent = OpenParent(true))
+            {
+                string digest;
+                using (RegistryKey key = parent.OpenSubKey(ServiceName))
+                {
+                    VerifyRegistration(key);
+                    digest = ReadShortcutDigest(key);
+                }
+                parent.DeleteSubKey(ServiceName, true);
+                return digest;
+            }
+        }
+    }
+
+    private sealed class Inventory
+    {
+        internal readonly List<string> Files = new List<string>();
+        internal readonly List<string> Directories = new List<string>();
+        internal readonly Dictionary<string, string> Hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static Inventory ReadInstalled(string root, bool withHashes)
+    {
+        VerifyDirectory(root);
+        string manifest = Path.Combine(root, ManifestName);
+        VerifyManaged(manifest, false);
+        if (new FileInfo(manifest).Length > 1024 * 1024)
+            throw new SetupException(Result.Conflict, "Список файлов установленной версии слишком большой.");
+        Inventory inventory = ParseInstalled(File.ReadAllLines(manifest, new UTF8Encoding(false, true)), withHashes);
+        foreach (string directory in inventory.Directories)
+            VerifyManaged(Path.Combine(root, directory), true);
+        foreach (string file in inventory.Files)
+            VerifyManaged(Path.Combine(root, file), false);
+        return inventory;
+    }
+
+    private static Inventory ParseInstalled(string[] lines, bool withHashes)
+    {
+        var inventory = new Inventory();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (lines.Length < 3 || !IsDigest(lines[0]) || (withHashes && lines[0] != PayloadDigest.Sha256))
+            throw new SetupException(Result.Conflict, "Список файлов установленной версии повреждён.");
+
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string[] fields = lines[i].Split('\t');
+            bool directory = withHashes && fields.Length == 1 && fields[0].EndsWith("\\", StringComparison.Ordinal);
+            if ((!withHashes && fields.Length != 1) ||
+                (withHashes && !directory && (fields.Length != 2 || !IsDigest(fields[1]))))
+                throw new SetupException(Result.Conflict, "Недопустимая строка в списке файлов установки.");
+            string name = directory ? fields[0].Substring(0, fields[0].Length - 1) : fields[0];
+            string[] parts = name.Split('\\');
+            if (IsReserved(parts[0]) || (!directory && !seen.Add(name)))
+                throw new SetupException(Result.Conflict, "Недопустимый путь в списке файлов установки.");
+            string relative = "";
+            for (int j = 0; j < parts.Length; j++)
+            {
+                ValidatePart(parts[j]);
+                relative = Path.Combine(relative, parts[j]);
+                if ((directory || j < parts.Length - 1) && directories.Add(relative))
+                    inventory.Directories.Add(relative);
+            }
+            if (!directory)
+            {
+                inventory.Files.Add(relative);
+                if (withHashes)
+                    inventory.Hashes.Add(relative, fields[1]);
+            }
+        }
+        if (!seen.Contains(EditorExe) || !seen.Contains(ServiceExe) || !directories.Contains("_internal"))
+            throw new SetupException(Result.Conflict, "В списке файлов установки отсутствуют обязательные компоненты.");
+        if (seen.Overlaps(directories))
+            throw new SetupException(Result.Conflict, "В списке файлов установки пересекаются пути файлов и папок.");
+        inventory.Files.Add(ManifestName);
+        return inventory;
+    }
+
+    private static void VerifyManaged(string path, bool directory)
+    {
+        CheckPath(path, directory, false);
+        // Reject 8.3 aliases. A line in the manifest must name the actual directory entry.
+        string parent = Path.GetDirectoryName(path);
+        bool found = false;
+        foreach (string entry in Directory.EnumerateFileSystemEntries(parent, Path.GetFileName(path)))
+        {
+            if (String.Equals(entry, path, StringComparison.OrdinalIgnoreCase))
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            throw new SetupException(Result.Conflict, "Путь в списке файлов не совпадает с именем на диске: " + path);
+
+        const AccessControlSections sections = AccessControlSections.Access | AccessControlSections.Owner;
+        FileSystemSecurity acl = directory ? (FileSystemSecurity)Directory.GetAccessControl(path, sections) :
+            File.GetAccessControl(path, sections);
+        var descriptor = new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0);
+        if ((!Administrators.Equals(descriptor.Owner) && !SystemAccount.Equals(descriptor.Owner)) ||
+            descriptor.DiscretionaryAcl == null)
+            throw new SetupException(Result.Conflict, "Не подтверждена защита установленного файла: " + path);
+
+        foreach (GenericAce ace in descriptor.DiscretionaryAcl)
+        {
+            var rule = ace as CommonAce;
+            if (rule == null || rule.IsCallback || rule.AceQualifier != AceQualifier.AccessAllowed ||
+                (!Administrators.Equals(rule.SecurityIdentifier) && !SystemAccount.Equals(rule.SecurityIdentifier) &&
+                 (!Users.Equals(rule.SecurityIdentifier) ||
+                  (rule.AccessMask & ~(int)(FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize)) != 0)))
+                throw new SetupException(Result.Conflict, "Изменены разрешения установленного файла: " + path);
+        }
+    }
+
+    private sealed class Staging
+    {
+        internal readonly string Root, New, Old;
+        internal readonly List<string> NewFiles = new List<string>();
+        internal readonly List<string> NewDirectories = new List<string>();
+        internal readonly List<string> OldDirectories = new List<string>();
+
+        internal Staging(string root)
+        {
+            Root = Path.Combine(Path.GetDirectoryName(root), ".amnezia-live-setup-" + Guid.NewGuid().ToString("N"));
+            New = Path.Combine(Root, "new");
+            Old = Path.Combine(Root, "old");
+            CreateRoot(Root);
+        }
+
+        internal void Extract(Payload payload)
+        {
+            CreateManagedDirectory(New);
+            foreach (string relative in payload.Directories)
+            {
+                CreateManagedDirectory(Path.Combine(New, relative));
+                NewDirectories.Add(relative);
+            }
+            foreach (var item in payload.Files)
+            {
+                using (Stream input = item.Value.Open())
+                using (var output = CreateManagedFile(Path.Combine(New, item.Key)))
+                {
+                    NewFiles.Add(item.Key);
+                    input.CopyTo(output);
+                }
+            }
+            using (var output = CreateManagedFile(Path.Combine(New, ManifestName)))
+            using (var writer = new StreamWriter(output, new UTF8Encoding(false)))
+            {
+                NewFiles.Add(ManifestName);
+                writer.WriteLine(PayloadDigest.Sha256);
+                foreach (string directory in payload.Directories)
+                    writer.WriteLine(directory + "\\");
+                foreach (var item in payload.Files)
+                    writer.WriteLine(item.Key + "\t" + HashFile(Path.Combine(New, item.Key)));
+            }
+            using (Stream input = Assembly.GetExecutingAssembly().GetManifestResourceStream(CompanionName))
+            using (var output = CreateManagedFile(Path.Combine(New, SetupExe)))
+            {
+                NewFiles.Add(SetupExe);
+                if (input == null)
+                    throw new SetupException(Result.Payload, "В установщике отсутствует деинсталлятор.");
+                input.CopyTo(output);
+            }
+        }
+
+        internal void BackUp(string root, Inventory inventory, List<string> moved)
+        {
+            CreateManagedDirectory(Old);
+            foreach (string relative in inventory.Directories)
+            {
+                CreateManagedDirectory(Path.Combine(Old, relative));
+                OldDirectories.Add(relative);
+            }
+            // Move the editor last so its closed-image guard covers the other moves.
+            foreach (string relative in inventory.Files)
+            {
+                if (!String.Equals(relative, EditorExe, StringComparison.OrdinalIgnoreCase))
+                    MoveOut(root, relative, moved);
+            }
+            MoveOut(root, EditorExe, moved);
+        }
+
+        private void MoveOut(string root, string relative, List<string> moved)
+        {
+            MoveInstalledFile(Path.Combine(root, relative), Path.Combine(Old, relative));
+            moved.Add(relative);
+        }
+
+        internal void Publish(string root, List<string> files, List<string> directories)
+        {
+            foreach (string relative in NewDirectories)
+            {
+                string path = Path.Combine(root, relative);
+                if (!CheckPath(path, true, true))
+                {
+                    CreateManagedDirectory(path);
+                    directories.Add(path);
+                }
+                VerifyManaged(path, true);
+            }
+            foreach (string relative in NewFiles)
+            {
+                string path = Path.Combine(root, relative);
+                File.Move(Path.Combine(New, relative), path);
+                files.Add(path);
+            }
+        }
+
+        internal void Clean(List<string> retired)
+        {
+            foreach (string file in NewFiles)
+                RemoveFile(Path.Combine(New, file));
+            foreach (string file in retired)
+                RemoveFile(Path.Combine(Old, file));
+            for (int i = NewDirectories.Count - 1; i >= 0; i--)
+                RemoveEmptyDirectory(Path.Combine(New, NewDirectories[i]));
+            for (int i = OldDirectories.Count - 1; i >= 0; i--)
+                RemoveEmptyDirectory(Path.Combine(Old, OldDirectories[i]));
+            RemoveEmptyDirectory(New);
+            RemoveEmptyDirectory(Old);
+            RemoveEmptyDirectory(Root);
+        }
+    }
+
+    private static void StartService(ServiceHandle service)
+    {
+        if (!Native.StartService(service, 0, IntPtr.Zero))
+            throw ServiceError(Result.Start, "Не удалось запустить службу маршрутов");
+        WaitFor(service, Native.Running, Result.Start);
+    }
+
+    private static void RemovePublished(List<string> files, List<string> directories)
+    {
+        foreach (string file in files)
+            RemoveFile(file);
+        for (int i = directories.Count - 1; i >= 0; i--)
+            RemoveEmptyDirectory(directories[i]);
+    }
+
+    private static SetupException RollbackFailed(Exception primary, string rollback, string staging)
+    {
+        return new SetupException(Result.Cleanup, primary.Message + Environment.NewLine +
+            "Откат не завершён: " + rollback + Environment.NewLine + staging);
+    }
+
+    private static bool AttemptRollback(List<string> errors, string action, Action attempt)
+    {
+        try
+        {
+            attempt();
+            return true;
+        }
+        catch (Exception error)
+        {
+            errors.Add(action + ". " + error.Message);
+            return false;
+        }
+    }
+
+    private static bool RestoreFiles(Staging staging, string root, List<string> files, List<string> errors)
+    {
+        bool restored = true;
+        foreach (string file in files)
+        {
+            restored &= AttemptRollback(errors, "Не удалось восстановить файл " + file,
+                () => MoveInstalledFile(Path.Combine(staging.Old, file), Path.Combine(root, file)));
+        }
+        return restored;
+    }
+
+    private static void FinishRollback(Staging staging, List<string> files, List<string> errors, Exception primary)
+    {
+        if (errors.Count == 0)
+            AttemptRollback(errors, "Не удалось очистить временную папку", () => staging.Clean(files));
+        if (errors.Count != 0)
+            throw RollbackFailed(primary, String.Join(Environment.NewLine, errors), staging.Root);
+    }
+
+    private static void Install(ServiceHandle manager, string root, string image, Payload payload, Integration integration)
+    {
         using (ServiceHandle existing = OpenService(manager, Native.QueryConfig, true))
         {
             if (existing != null)
                 throw new SetupException(Result.Conflict, "Служба маршрутов уже существует.");
         }
-
+        integration.RequireUnregistered();
+        integration.RequireShortcutVacant();
         var files = new List<string>();
         var directories = new List<string>();
+        var staging = new Staging(root);
         ServiceHandle service = null;
         try
         {
-            CreateRoot(root);
-            directories.Add(root);
-            VerifyDirectory(root);
-            foreach (string relative in payload.Directories)
+            staging.Extract(payload);
+            using (FileStream editor = LockEditor(staging.New))
             {
-                string path = Path.Combine(root, relative);
-                CheckPath(Path.GetDirectoryName(path), true, false);
-                if (CheckPath(path, true, true))
-                    throw new SetupException(Result.Conflict, "Папка из архива уже существует: " + path);
-                Directory.CreateDirectory(path);
-                directories.Add(path);
+                CreateRoot(root);
+                directories.Add(root);
+                VerifyDirectory(root);
+                staging.Publish(root, files, directories);
+                service = Native.CreateService(manager, ServiceName, Title + " Routes",
+                    Native.ChangeConfig | Native.Start | Native.Status | Native.Stop | Native.Delete,
+                    Native.OwnProcess, Native.AutoStart, 1, image, null, IntPtr.Zero, null, null, null);
+                if (service.IsInvalid)
+                    throw ServiceError(Result.Service, "Не удалось зарегистрировать службу маршрутов");
+                SetPrivileges(service);
+                StartService(service);
+                integration.Register(staging.Root, false);
             }
-            foreach (var item in payload.Files)
-            {
-                string path = Path.Combine(root, item.Key);
-                CheckPath(Path.GetDirectoryName(path), true, false);
-                using (Stream input = item.Value.Open())
-                using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    files.Add(path);
-                    input.CopyTo(output);
-                }
-            }
-            string manifest = Path.Combine(root, ManifestName);
-            using (var output = new FileStream(manifest, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            using (var writer = new StreamWriter(output, new UTF8Encoding(false)))
-            {
-                files.Add(manifest);
-                writer.Write(payload.Manifest());
-            }
-
-            service = Native.CreateService(manager, ServiceName, Title + " Routes",
-                Native.ChangeConfig | Native.Start | Native.Status | Native.Stop | Native.Delete,
-                Native.OwnProcess, Native.AutoStart, 1, image, null, IntPtr.Zero, null, null, null);
-            if (service.IsInvalid)
-                throw ServiceError(Result.Service, "Не удалось зарегистрировать службу маршрутов");
-            SetPrivileges(service);
-            if (!Native.StartService(service, 0, IntPtr.Zero))
-                throw ServiceError(Result.Start, "Не удалось запустить службу маршрутов");
-            WaitFor(service, Native.Running, Result.Start);
         }
         catch (Exception primary)
         {
@@ -393,16 +965,10 @@ internal static class Setup
                     StopService(service);
                     DeleteService(service);
                 }
-                foreach (string file in files)
-                    RemoveFile(file);
-                for (int i = directories.Count - 1; i >= 0; i--)
-                    RemoveEmptyDirectory(directories[i]);
+                RemovePublished(files, directories);
+                staging.Clean(new List<string>());
             }
-            catch (Exception rollback)
-            {
-                throw new SetupException(Result.Cleanup, primary.Message + Environment.NewLine +
-                    "Откат не завершён: " + rollback.Message);
-            }
+            catch (Exception rollback) { throw RollbackFailed(primary, rollback.Message, staging.Root); }
             throw;
         }
         finally
@@ -410,50 +976,271 @@ internal static class Setup
             if (service != null)
                 service.Dispose();
         }
+        staging.Clean(new List<string>());
     }
 
-    private static void Uninstall(ServiceHandle manager, string root, string image, Payload payload)
+    private static void RequireIdle(string root)
     {
-        VerifyDirectory(root);
-        string manifest = Path.Combine(root, ManifestName);
-        if (!CheckPath(manifest, false, true) ||
-            File.ReadAllText(manifest, new UTF8Encoding(false, true)) != payload.Manifest())
-            throw new SetupException(Result.Conflict, "Для удаления используйте тот же выпуск установщика, которым была выполнена установка.");
-
-        using (ServiceHandle service = OpenService(manager, Native.QueryConfig | Native.Status | Native.Stop | Native.Delete, false))
+        string installed = Path.Combine(root, EditorExe);
+        var editors = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(EditorExe));
+        try
         {
-            VerifyService(service, image);
-            foreach (var file in payload.Files)
+            foreach (Process editor in editors)
             {
-                string path = Path.Combine(root, file.Key);
-                if (!CheckPath(path, false, true))
-                    continue;
-                using (Stream installed = File.OpenRead(path))
-                using (Stream original = file.Value.Open())
+                using (SafeProcessHandle process = Native.OpenProcess(0x1000, false, editor.Id))
                 {
-                    if (installed.Length != file.Value.Length || Hash(installed) != Hash(original))
-                        throw new SetupException(Result.Conflict, "Установленный файл изменён: " + path);
+                    if (process.IsInvalid)
+                    {
+                        int openError = Marshal.GetLastWin32Error();
+                        if (openError == 87) // The process exited after enumeration.
+                            continue;
+                        throw ServiceError(Result.Conflict, "Не удалось проверить запущенный редактор Amnezia Live", openError);
+                    }
+                    var image = new StringBuilder(32768);
+                    int capacity = image.Capacity;
+                    if (!Native.QueryFullProcessImageName(process, 0, image, ref capacity))
+                        throw ServiceError(Result.Conflict, "Не удалось определить путь запущенного редактора Amnezia Live");
+                    if (String.Equals(image.ToString(), installed, StringComparison.OrdinalIgnoreCase))
+                        throw new SetupException(Result.Conflict, "Закройте установленный редактор Amnezia Live во всех сеансах Windows.");
                 }
             }
-            foreach (string directory in payload.Directories)
-                CheckPath(Path.Combine(root, directory), true, true);
+        }
+        finally
+        {
+            foreach (Process editor in editors)
+                editor.Dispose();
+        }
+        IntPtr table;
+        uint error = Native.GetIpForwardTable2(2, out table);
+        if (error != 0)
+            throw ServiceError(Result.Service, "Не удалось проверить наличие временных маршрутов", (int)error);
+        try
+        {
+            int count = Marshal.ReadInt32(table);
+            int offset = Marshal.OffsetOf(typeof(Native.ForwardTable), "First").ToInt32();
+            int step = Marshal.SizeOf(typeof(Native.ForwardRow));
+            for (int i = 0; i < count; i++)
+            {
+                var row = (Native.ForwardRow)Marshal.PtrToStructure(IntPtr.Add(table, offset + i * step),
+                    typeof(Native.ForwardRow));
+                if (row.PrefixLength == 32 && row.Protocol == 3 && row.Metric == 24178 &&
+                    row.ValidLifetime > 0 && row.ValidLifetime <= 90 && row.Immortal == 0)
+                    throw new SetupException(Result.Conflict, "Есть активные временные маршруты Amnezia Live. Дождитесь их завершения.");
+            }
+        }
+        finally { Native.FreeMibTable(table); }
+    }
 
-            StopService(service);
-            foreach (string path in payload.Files.Keys)
-                RemoveFile(Path.Combine(root, path));
-            for (int i = payload.Directories.Count - 1; i >= 0; i--)
-                RemoveEmptyDirectory(Path.Combine(root, payload.Directories[i]));
-            DeleteService(service);
+    private static FileStream LockEditor(string root)
+    {
+        // Deny new opens of the editor while allowing its move between protected directories.
+        return new FileStream(Path.Combine(root, EditorExe), FileMode.Open, FileAccess.Read, FileShare.Delete);
+    }
+
+    private static void RestartPrevious(ServiceHandle service)
+    {
+        uint state = QueryStatus(service, Result.Service).State;
+        if (state == Native.StopPending)
+        {
+            WaitFor(service, Native.Stopped, Result.Service);
+            state = Native.Stopped;
+        }
+        if (state == Native.Stopped)
+            StartService(service);
+    }
+
+    private static void RestartRestored(ServiceHandle service, string root, string image, List<string> errors)
+    {
+        AttemptRollback(errors, "Не удалось запустить прежнюю службу", () =>
+        {
+            VerifyManaged(Path.Combine(root, ServiceExe), false);
+            VerifyService(service, image);
+            RestartPrevious(service);
+        });
+    }
+
+    private static void Upgrade(ServiceHandle manager, string root, string image, Payload payload, Integration integration)
+    {
+        integration.RequireUnregistered();
+        Inventory installed = ReadInstalled(root, false);
+        if (CheckPath(Path.Combine(root, SetupExe), false, true))
+            throw new SetupException(Result.Conflict, "Адрес встроенного деинсталлятора уже занят.");
+        using (ServiceHandle service = OpenService(manager, Native.QueryConfig | Native.Status | Native.Stop | Native.Start, false))
+        {
+            VerifyService(service, image);
+            RequireIdle(root);
+            var owned = new HashSet<string>(installed.Files, StringComparer.OrdinalIgnoreCase);
+            foreach (string directory in payload.Directories)
+            {
+                string path = Path.Combine(root, directory);
+                if (CheckPath(path, true, true))
+                    VerifyManaged(path, true);
+            }
+            foreach (string file in payload.Files.Keys)
+            {
+                if (!owned.Contains(file) && CheckPath(Path.Combine(root, file), false, true))
+                    throw new SetupException(Result.Conflict, "Файл новой версии уже существует: " + file);
+            }
+            var staging = new Staging(root);
+            var oldFiles = new List<string>();
+            var newFiles = new List<string>();
+            var newDirectories = new List<string>();
+            bool restart = QueryStatus(service, Result.Service).State != Native.Stopped;
+            bool stopping = false, starting = false;
+            try
+            {
+                staging.Extract(payload);
+                using (FileStream editor = LockEditor(root))
+                {
+                    RequireIdle(root);
+                    stopping = true;
+                    StopService(service);
+                    staging.BackUp(root, installed, oldFiles);
+                }
+                using (FileStream editor = LockEditor(staging.New))
+                {
+                    staging.Publish(root, newFiles, newDirectories);
+                    starting = true;
+                    StartService(service);
+                    integration.Register(staging.Root, true);
+                }
+            }
+            catch (Exception primary)
+            {
+                var errors = new List<string>();
+                bool newServiceStopped = !starting ||
+                    AttemptRollback(errors, "Не удалось остановить новую службу", () => StopService(service));
+                if (newServiceStopped)
+                {
+                    bool removed = true;
+                    foreach (string path in newFiles)
+                        removed &= AttemptRollback(errors, "Не удалось удалить новый файл " + path, () => RemoveFile(path));
+                    for (int i = newDirectories.Count - 1; i >= 0; i--)
+                    {
+                        string path = newDirectories[i];
+                        AttemptRollback(errors, "Не удалось удалить новую папку " + path, () => RemoveEmptyDirectory(path));
+                    }
+                    bool restored = RestoreFiles(staging, root, oldFiles, errors);
+                    if (removed && restored && stopping && restart)
+                        RestartRestored(service, root, image, errors);
+                }
+                FinishRollback(staging, oldFiles, errors, primary);
+                throw;
+            }
+            staging.Clean(oldFiles);
+        }
+        for (int i = installed.Directories.Count - 1; i >= 0; i--)
+            RemoveEmptyDirectory(Path.Combine(root, installed.Directories[i]));
+    }
+
+    private static bool Uninstall(ServiceHandle manager, string root, string image, Integration integration)
+    {
+        VerifyDirectory(root);
+        integration.VerifyRegistration();
+        string installedSetup = Path.Combine(root, SetupExe);
+        Inventory inventory = ReadInstalled(root, true);
+        foreach (var item in inventory.Hashes)
+        {
+            string path = Path.Combine(root, item.Key);
+            if (HashFile(path) != item.Value)
+                throw new SetupException(Result.Conflict, "Установленный файл изменён: " + path);
         }
 
-        RemoveFile(manifest);
+        using (ServiceHandle service = OpenService(manager, Native.QueryConfig | Native.Status | Native.Stop | Native.Delete | Native.Start, false))
+        {
+            VerifyService(service, image);
+            RequireIdle(root);
+            var staging = new Staging(root);
+            var retired = new List<string>();
+            bool restart = QueryStatus(service, Result.Service).State != Native.Stopped;
+            bool stopping = false;
+            string removedShortcut = null;
+            try
+            {
+                using (FileStream editor = LockEditor(root))
+                {
+                    RequireIdle(root);
+                    stopping = true;
+                    StopService(service);
+                    staging.BackUp(root, inventory, retired);
+                }
+                removedShortcut = integration.Unregister();
+                integration.RemoveShortcut(removedShortcut);
+                DeleteService(service);
+            }
+            catch (Exception primary)
+            {
+                var errors = new List<string>();
+                bool restored = RestoreFiles(staging, root, retired, errors);
+                if (restored && stopping && restart)
+                    RestartRestored(service, root, image, errors);
+                if (restored && removedShortcut != null)
+                    AttemptRollback(errors, "Не удалось восстановить запись в списке приложений Windows",
+                        () => integration.Register(staging.Root, true, removedShortcut.Length != 0));
+                FinishRollback(staging, retired, errors, primary);
+                throw;
+            }
+            staging.Clean(retired);
+        }
+
+        for (int i = inventory.Directories.Count - 1; i >= 0; i--)
+            RemoveEmptyDirectory(Path.Combine(root, inventory.Directories[i]));
+        try { RemoveFile(installedSetup); }
+        catch (Exception error)
+        {
+            if (!(error is IOException) && !(error is UnauthorizedAccessException))
+                throw;
+            ScheduleDelete(installedSetup);
+            string[] remaining = Directory.GetFileSystemEntries(root);
+            if (remaining.Length == 1 && String.Equals(remaining[0], installedSetup, StringComparison.OrdinalIgnoreCase))
+                ScheduleDelete(root);
+            return true;
+        }
         RemoveEmptyDirectory(root);
+        return false;
+    }
+
+    private static void ScheduleDelete(string path)
+    {
+        if (!Native.MoveFileEx(path, null, 4))
+            throw ServiceError(Result.Cleanup, "Не удалось запланировать удаление после перезагрузки: " + path);
     }
 
     private static void RemoveFile(string path)
     {
         if (CheckPath(path, false, true))
-            File.Delete(path);
+            AfterServiceExit(path, () => File.Delete(path));
+    }
+
+    private static void MoveInstalledFile(string source, string destination)
+    {
+        AfterServiceExit(source, () => File.Move(source, destination));
+    }
+
+    private static void AfterServiceExit(string path, Action action)
+    {
+        if (!String.Equals(Path.GetFileName(path), ServiceExe, StringComparison.OrdinalIgnoreCase))
+        {
+            action();
+            return;
+        }
+        // A service can report STOPPED before Windows releases its executable image.
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                action();
+                return;
+            }
+            catch (IOException error)
+            {
+                const int sharingViolation = unchecked((int)0x80070020);
+                if (error.HResult != sharingViolation || elapsed.ElapsedMilliseconds >= 3000)
+                    throw;
+                Thread.Sleep(100);
+            }
+        }
     }
 
     private static void RemoveEmptyDirectory(string path)
@@ -486,6 +1273,9 @@ internal static class Setup
                 throw ServiceError(Result.Service, "Не удалось прочитать параметры службы");
             var configuration = (Native.ServiceConfig)Marshal.PtrToStructure(buffer, typeof(Native.ServiceConfig));
             if (configuration.Type != Native.OwnProcess ||
+                configuration.StartType != Native.AutoStart || configuration.ErrorControl != 1 ||
+                !String.IsNullOrEmpty(Marshal.PtrToStringUni(configuration.LoadOrderGroup)) ||
+                !String.IsNullOrEmpty(Marshal.PtrToStringUni(configuration.Dependencies)) ||
                 !String.Equals(Marshal.PtrToStringUni(configuration.Account), "LocalSystem", StringComparison.OrdinalIgnoreCase) ||
                 !String.Equals(Marshal.PtrToStringUni(configuration.Image), image, StringComparison.Ordinal))
                 throw new SetupException(Result.Owner, "Путь службы или учётная запись Windows не совпадают с установкой.");
@@ -615,6 +1405,47 @@ internal static class Setup
             internal uint WaitHint;
         }
 
+        // NETIOAPI MIB_IPFORWARD_ROW2, with the fields used by the lease guard.
+        [StructLayout(LayoutKind.Explicit, Size = 104)]
+        internal struct ForwardRow
+        {
+            [FieldOffset(40)] internal byte PrefixLength;
+            [FieldOffset(76)] internal uint ValidLifetime;
+            [FieldOffset(84)] internal uint Metric;
+            [FieldOffset(88)] internal uint Protocol;
+            [FieldOffset(95)] internal byte Immortal;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        internal struct ForwardTable
+        {
+            [FieldOffset(0)] internal uint Count;
+            [FieldOffset(8)] internal ForwardRow First;
+        }
+
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface ShellLink
+        {
+            void GetPath(IntPtr path, int length, IntPtr data, uint flags);
+            void GetIDList(out IntPtr identifier);
+            void SetIDList(IntPtr identifier);
+            void GetDescription(IntPtr text, int length);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+            void GetWorkingDirectory(IntPtr directory, int length);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
+            void GetArguments(IntPtr arguments, int length);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
+            void GetHotkey(out short hotkey);
+            void SetHotkey(short hotkey);
+            void GetShowCmd(out int command);
+            void SetShowCmd(int command);
+            void GetIconLocation(IntPtr path, int length, out int index);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+            void Resolve(IntPtr window, uint flags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         internal struct ServiceConfig
         {
@@ -629,11 +1460,44 @@ internal static class Setup
             internal IntPtr DisplayName;
         }
 
+        [ComImport, Guid("00000001-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface ClassFactory
+        {
+            void CreateInstance(IntPtr outer, ref Guid implementation, [MarshalAs(UnmanagedType.Interface)] out object instance);
+            void LockServer([MarshalAs(UnmanagedType.Bool)] bool locked);
+        }
+
         [DllImport("shell32.dll", ExactSpelling = true)]
         internal static extern int SHGetKnownFolderPath(ref Guid folder, uint flags, IntPtr token, out IntPtr path);
 
+        [DllImport("windows.storage.dll", EntryPoint = "DllGetClassObject", ExactSpelling = true)]
+        internal static extern int ShellGetClassObject(ref Guid clsid, ref Guid iid,
+            [MarshalAs(UnmanagedType.Interface)] out ClassFactory factory);
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         internal static extern bool CreateDirectory(string path, ref SecurityAttributes attributes);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern bool MoveFileEx(string source, string destination, uint flags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int processId);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder image, ref int length);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        internal static extern bool CreateRestrictedToken(IntPtr token, uint flags, uint disableCount, IntPtr disabledSids,
+            uint deleteCount, IntPtr deletedPrivileges, uint restrictCount, IntPtr restrictedSids, out IntPtr newToken);
+
+        [DllImport("iphlpapi.dll")]
+        internal static extern uint GetIpForwardTable2(ushort family, out IntPtr table);
+
+        [DllImport("iphlpapi.dll")]
+        internal static extern void FreeMibTable(IntPtr table);
 
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         internal static extern ServiceHandle OpenSCManager(string machine, string database, uint access);

@@ -2,16 +2,19 @@ import ntpath
 import os
 import re
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHeaderView,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QStackedWidget,
@@ -23,6 +26,37 @@ from PySide6.QtWidgets import (
 )
 
 from sitepanel import SitePanel
+import history
+import processpicker
+from updates import UpdateCheck, RELEASES, VERSION
+
+
+def _restore_history(panel, kind):
+    is_sites = kind == "sites"
+    if panel._dirty() or (is_sites and panel._entry.text().strip()):
+        panel._set_status("Сначала примените или отмените черновик и очистите поле ввода.", "warning")
+        return
+    backend = panel._sites if is_sites else panel._backend
+    key = "sites" if is_sites else "paths"
+    try:
+        state = backend.snapshot()
+        panel._adopt_snapshot(state, retain_draft=False)
+        if not state.get("can_apply") or not state.get("profile"):
+            raise RuntimeError(state.get("message") or "Не удалось проверить профиль.")
+        draft = history.select(panel, kind, state[key], state["profile"])
+        if draft is None or draft == state[key]:
+            return
+        if is_sites:
+            panel._start("Восстанавливаем список сайтов…")
+            panel._draft = draft
+            panel._draft_revision = state["revision"]
+            panel._render()
+            QTimer.singleShot(0, panel, panel._write_sites)
+        else:
+            panel._start("Восстанавливаем список приложений…",
+                         lambda: panel._write_paths(state["revision"], draft))
+    except Exception as exc:
+        panel._set_status(str(exc) or "История недоступна.", "error")
 
 
 MAX_APPS = 128
@@ -117,11 +151,13 @@ class MainWindow(QMainWindow):
         self._message_level = "normal"
         self._tabs = None
         self._site_panel = None
+        self._shortcut = None
+        self._updates = None
 
         self.setWindowTitle("Amnezia Live · Исключения приложений")
         self.setFont(QFont("Segoe UI", 10))
-        self.resize(770, 535)
-        self.setMinimumSize(600, 490)
+        self.resize(900, 580)
+        self.setMinimumSize(760, 510)
         self._build(sites, open_session)
         self._render_paths()
         self._refresh()
@@ -133,8 +169,8 @@ class MainWindow(QMainWindow):
             self.setCentralWidget(root)
         else:
             self.setWindowTitle("Amnezia Live · Исключения VPN")
-            self.resize(770, 590)
-            self.setMinimumSize(650, 555)
+            self.resize(940, 685)
+            self.setMinimumSize(760, 590)
             self._tabs = QTabWidget()
             self._tabs.setObjectName("navigation")
             self._tabs.setAccessibleName("Тип исключений VPN")
@@ -142,6 +178,19 @@ class MainWindow(QMainWindow):
             self._tabs.addTab(root, "Приложения")
             self._site_panel = SitePanel(sites, lambda: self._busy, open_session=open_session)
             self._tabs.addTab(self._site_panel, "Сайты и IP")
+            self._site_panel.dns_pending_changed.connect(self._dns_pending)
+            tools = QWidget()
+            tool_layout = QHBoxLayout(tools)
+            tool_layout.setContentsMargins(0, 2, 24, 2)
+            self._history_button = QPushButton("История")
+            self._history_button.setToolTip("Сохранённые списки и восстановление для текущей вкладки")
+            self._history_button.clicked.connect(self._history)
+            tool_layout.addWidget(self._history_button)
+            self._updates_button = QPushButton("Обновления")
+            self._updates_button.setToolTip(f"Amnezia Live {VERSION} · Проверить новую версию на GitHub")
+            self._updates_button.clicked.connect(self._check_updates)
+            tool_layout.addWidget(self._updates_button)
+            self._tabs.setCornerWidget(tools)
             self._tabs.currentChanged.connect(self._activate_tab)
             self._site_panel.busy_changed.connect(self._sync_operations)
         layout = QVBoxLayout(root)
@@ -174,10 +223,17 @@ class MainWindow(QMainWindow):
         self._add_button = QPushButton("Добавить .exe…")
         self._add_button.clicked.connect(self._choose_files)
         toolbar.addWidget(self._add_button)
+        self._running_button = QPushButton("Из запущенных…")
+        self._running_button.clicked.connect(self._running_apps)
+        toolbar.addWidget(self._running_button)
         self._remove_button = QPushButton("Удалить выбранные")
         self._remove_button.clicked.connect(self._remove_selected)
         toolbar.addWidget(self._remove_button)
         toolbar.addStretch()
+        self._hotkey = QCheckBox("Ctrl+Alt+F8")
+        self._hotkey.setToolTip("Пока редактор открыт, добавить активную программу в черновик")
+        self._hotkey.toggled.connect(self._toggle_hotkey)
+        toolbar.addWidget(self._hotkey)
         self._count = _label("", "secondary")
         toolbar.addWidget(self._count)
         card_layout.addLayout(toolbar)
@@ -245,15 +301,52 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(STYLESHEET)
 
     def _activate_tab(self, index):
-        if index == 1 and self._site_panel._snapshot is None:
+        if index == 1 and self._site_panel._snapshot is None and not self._site_panel.busy:
             self._site_panel._refresh()
+
+    def _dns_pending(self, count):
+        self._tabs.setTabText(1, f"Сайты и IP · DNS {count}" if count else "Сайты и IP")
 
     def _sync_operations(self):
         if self._tabs is not None:
+            self._history_button.setEnabled(not (self._busy or self._site_panel.busy))
             self._tabs.setTabEnabled(0, not self._site_panel.busy)
             self._tabs.setTabEnabled(1, not self._busy)
             self._tabs.tabBar().setEnabled(not (self._busy or self._site_panel.busy))
             self._site_panel._update_controls()
+
+    def _history(self):
+        if self._busy or self._site_panel.busy:
+            return
+        if self._tabs.currentIndex() == 1:
+            _restore_history(self._site_panel, "sites")
+        else:
+            _restore_history(self, "apps")
+
+    def _check_updates(self):
+        if self._updates is None:
+            self._updates = UpdateCheck(self)
+            self._updates.finished.connect(self._update_result)
+        self._updates_button.setEnabled(False)
+        self._updates_button.setText("Проверяем…")
+        self._updates.start()
+
+    def _update_result(self, text, newer):
+        self._updates_button.setEnabled(True)
+        self._updates_button.setText("Обновления")
+        if not self.isVisible():
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Обновления Amnezia Live")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(text)
+        box.setStandardButtons(QMessageBox.Close)
+        if newer:
+            from PySide6.QtGui import QDesktopServices
+            button = box.addButton("Открыть релизы GitHub", QMessageBox.ActionRole)
+            button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(RELEASES)))
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.open()
 
     def _set_status(self, message, level="normal"):
         self._status.setText(message)
@@ -273,6 +366,8 @@ class MainWindow(QMainWindow):
         editable = self._snapshot is not None and not self._busy and not self._conflicted()
         self._table.setEnabled(not self._busy)
         self._add_button.setEnabled(editable and len(self._draft) < MAX_APPS)
+        self._running_button.setEnabled(self._add_button.isEnabled())
+        self._hotkey.setEnabled(not self._busy)
         self._remove_button.setEnabled(editable and bool(self._table.selectedItems()))
         self._refresh_button.setEnabled(not self._busy)
         self._reset_button.setEnabled(not self._busy and self._dirty())
@@ -282,6 +377,8 @@ class MainWindow(QMainWindow):
         )
 
     def _render_paths(self, selected_rows=()):
+        if self._tabs is not None:
+            self._tabs.setTabText(0, "Приложения •" if self._dirty() else "Приложения")
         self._table.blockSignals(True)
         self._table.clearSelection()
         self._table.setRowCount(len(self._draft))
@@ -332,6 +429,39 @@ class MainWindow(QMainWindow):
         if self._busy or not self._add_button.isEnabled():
             return
         files, _ = QFileDialog.getOpenFileNames(self, "Выбрать приложения", "", "Приложения (*.exe)")
+        self._stage_files(files)
+
+    def _running_apps(self):
+        try:
+            self._stage_files(processpicker.pick_processes(self))
+        except Exception as exc:
+            self._set_status(str(exc) or "Не удалось загрузить список программ.", "error")
+
+    def _toggle_hotkey(self, enabled):
+        if not enabled:
+            if self._shortcut:
+                self._shortcut.disable()
+            if self._snapshot:
+                self._draft_status()
+            else:
+                self._set_status("")
+            return
+        try:
+            if self._shortcut is None:
+                self._shortcut = processpicker.ActiveAppShortcut(self, self._stage_active)
+            self._shortcut.enable()
+            self._set_status("Нажмите Ctrl+Alt+F8 в нужном окне. Программа попадёт в черновик до нажатия «Применить».")
+        except RuntimeError as exc:
+            self._hotkey.setChecked(False)
+            self._set_status(str(exc), "warning")
+
+    def _stage_active(self, path):
+        if (not self._hotkey.isChecked() or not self._add_button.isEnabled()
+                or (self._site_panel and self._site_panel.busy) or QApplication.activeModalWidget()):
+            return
+        self._stage_files([path])
+
+    def _stage_files(self, files):
         if not files:
             return
 
@@ -390,6 +520,10 @@ class MainWindow(QMainWindow):
         self._progress.hide()
         self._update_controls()
         self._sync_operations()
+        panel = self._site_panel
+        if (panel is not None and panel._snapshot is None and not panel.busy and
+                panel._dns_watch.isChecked() and self.isVisible()):
+            panel._refresh()
 
     def _refresh(self):
         self._start("Обновляем список приложений…", self._read_snapshot)
@@ -434,6 +568,8 @@ class MainWindow(QMainWindow):
         if self._busy or (self._site_panel is not None and self._site_panel.busy):
             event.ignore()
             return
+        if self._shortcut:
+            self._shortcut.disable()
         super().closeEvent(event)
 
 
@@ -442,8 +578,8 @@ class SiteSessionWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Amnezia Live · Сайты и IP · Сеанс администратора")
         self.setFont(QFont("Segoe UI", 10))
-        self.resize(770, 615)
-        self.setMinimumSize(650, 500)
+        self.resize(940, 675)
+        self.setMinimumSize(760, 590)
         self.setStyleSheet(STYLESHEET)
         self._site_panel = SitePanel(
             sites,
@@ -454,6 +590,9 @@ class SiteSessionWindow(QMainWindow):
             ),
         )
         self.setCentralWidget(self._site_panel)
+        action = self.menuBar().addAction("История сайтов и IP")
+        action.triggered.connect(lambda: _restore_history(self._site_panel, "sites"))
+        self._site_panel.busy_changed.connect(lambda: action.setEnabled(not self._site_panel.busy))
         self._site_panel._refresh()
 
     def closeEvent(self, event):

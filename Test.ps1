@@ -7,7 +7,7 @@ Push-Location $PSScriptRoot
 try {
     & $Python -B -m unittest discover -s tests -p 'test_*.py'
     if ($LASTEXITCODE) { throw 'Ошибка модульных тестов.' }
-    foreach ($test in 'ui_smoke', 'site_ui_smoke', 'qt_test') {
+    foreach ($test in 'ui_smoke', 'site_ui_smoke', 'features_ui_smoke', 'qt_test') {
         & $Python -B "tests\$test.py"
         if ($LASTEXITCODE) { throw "Ошибка теста $test" }
     }

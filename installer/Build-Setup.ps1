@@ -40,16 +40,20 @@ internal static class PayloadDigest { internal const string Sha256 = "$digest"; 
   </trustInfo>
 </assembly>
 '@
-    & $compiler /nologo /target:winexe /platform:x64 /langversion:5 /optimize+ /codepage:65001 /warnaserror+ `
-        /win32manifest:Setup.manifest /out:Setup.exe /resource:payload.zip,AmneziaLive.Payload.zip `
-        "/reference:$framework\System.IO.Compression.dll" /reference:System.Windows.Forms.dll `
-        (Join-Path $PSScriptRoot 'Setup.cs') PayloadDigest.cs
+    $arguments = @(
+        '/nologo', '/target:winexe', '/platform:x64', '/langversion:5', '/optimize+', '/codepage:65001', '/warnaserror+'
+        '/win32manifest:Setup.manifest', "/reference:$framework\System.IO.Compression.dll", '/reference:System.Windows.Forms.dll'
+    )
+    $sources = @((Join-Path $PSScriptRoot 'Setup.cs'), 'PayloadDigest.cs')
+    & $compiler @arguments /define:UNINSTALL_ONLY /out:Uninstall.exe @sources
+    if ($LASTEXITCODE) { throw "The uninstaller compiler failed with exit code $LASTEXITCODE." }
+    & $compiler @arguments /out:Setup.exe /resource:payload.zip,AmneziaLive.Payload.zip /resource:Uninstall.exe,AmneziaLive.Uninstall.exe @sources
     if ($LASTEXITCODE) { throw "The setup compiler failed with exit code $LASTEXITCODE." }
     [IO.File]::Move((Join-Path $staging.FullName 'Setup.exe'), $outputPath, $true)
     Write-Output $outputPath
 } finally {
     Pop-Location
-    foreach ($file in 'payload.zip', 'PayloadDigest.cs', 'Setup.manifest', 'Setup.exe') {
+    foreach ($file in 'payload.zip', 'PayloadDigest.cs', 'Setup.manifest', 'Uninstall.exe', 'Setup.exe') {
         [IO.File]::Delete((Join-Path $staging.FullName $file))
     }
     [IO.Directory]::Delete($staging.FullName)

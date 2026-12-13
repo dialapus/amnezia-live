@@ -1,15 +1,18 @@
 from copy import deepcopy
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
 import unittest
+from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import QThread, Qt
+from PySide6.QtCore import QSettings, QThread, Qt
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QPushButton, QTabWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QListWidget, QPlainTextEdit, QPushButton, QTabWidget
 
 from ui_smoke import FakeBackend, MainWindow, WORK
 from window import SiteSessionWindow
@@ -17,7 +20,7 @@ from window import SiteSessionWindow
 
 EXAMPLE = {
     "archive.example": ["192.0.2.21", "192.0.2.22", "198.51.100.86"],
-    "status.example": ["192.0.2.21"],
+    "status.example": ["192.0.2.21", "192.0.2.100"],
     "203.0.113.12": "",
     "198.51.100.0/24": "",
 }
@@ -35,10 +38,20 @@ class FakeSites:
         self.error = None
         self.on_apply = None
         self.resolve_wait = None
+        self.routes = {
+            "archive.example": ("ok", "Напрямую", "192.0.2.21: основной адаптер"),
+            "status.example": ("error", "Часть через VPN", "192.0.2.21: основной адаптер\n192.0.2.100: VPN"),
+            "203.0.113.12": ("ok", "Напрямую", "203.0.113.12: основной адаптер"),
+        }
+        self.route_calls = []
 
     def _read(self):
         return dict(sites=deepcopy(self.sites), revision=self.revision, online=self.online,
-                    can_apply=self.can_apply, message=self.message)
+                    can_apply=self.can_apply, message=self.message, routes=deepcopy(self.routes))
+
+    def route_status(self, mapping):
+        self.route_calls.append(deepcopy(mapping))
+        return deepcopy(self.routes)
 
     def snapshot(self):
         assert QThread.currentThread() == QApplication.instance().thread()
@@ -82,8 +95,16 @@ def open_window(apps, sites, open_session=None):
     return window
 
 
-class SiteSmoke(unittest.TestCase):
+class IsolatedSettings(unittest.TestCase):
     def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.settings = QSettings(str(Path(directory) / "settings.ini"), QSettings.Format.IniFormat)
+        self.enterContext(patch("sitepanel.QSettings", return_value=self.settings))
+
+
+class SiteSmoke(IsolatedSettings):
+    def setUp(self):
+        super().setUp()
         self.apps = FakeBackend()
         self.sites = FakeSites()
         self.window = open_window(self.apps, self.sites)
@@ -101,6 +122,21 @@ class SiteSmoke(unittest.TestCase):
         QTest.keyClick(self.panel._entry, Qt.Key.Key_Return)
         self.wait_for_resolution()
 
+    def wait_for_dns(self):
+        deadline = monotonic() + 4
+        while self.panel._dns_scan is not None and monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertIsNone(self.panel._dns_scan)
+
+    def stage_review(self):
+        dialog = self.panel._dns_dialog
+        self.assertIsNotNone(dialog)
+        domains = dialog.findChild(QListWidget)
+        domains.item(0).setCheckState(Qt.CheckState.Checked)
+        button = next(button for button in dialog.findChildren(QPushButton) if button.text() == "В черновик")
+        button.click()
+        QApplication.processEvents()
+
     def test_search_addresses_and_protected_network(self):
         panel = self.panel
         self.assertEqual(self.window._tabs.tabText(0), "Приложения")
@@ -112,8 +148,13 @@ class SiteSmoke(unittest.TestCase):
         self.assertEqual([panel._table.item(row, 0).text() for row in range(panel._table.rowCount())],
                          ["archive.example", "status.example"])
         self.assertEqual(panel._table.item(0, 2).toolTip(), "192.0.2.21\n192.0.2.22\n198.51.100.86")
+        self.assertEqual(panel._table.item(0, 3).text(), "Напрямую")
+        self.assertIn("основной адаптер", panel._table.item(0, 3).toolTip())
+        self.assertEqual(panel._table.item(1, 3).text(), "Часть через VPN")
+        self.assertNotEqual(panel._table.item(0, 3).icon().cacheKey(), panel._table.item(1, 3).icon().cacheKey())
         panel._search.setText("198.51.100.0/24")
         self.assertEqual(panel._table.item(0, 1).text(), "Подсеть")
+        self.assertEqual(panel._table.item(0, 3).text(), "Не подтверждён")
         panel._table.selectRow(0)
         self.assertFalse(panel._remove_button.isEnabled())
         panel._search.setText("unknown.example")
@@ -143,6 +184,11 @@ class SiteSmoke(unittest.TestCase):
         self.assertTrue(panel._apply_button.isEnabled())
         self.add("192.0.2.10")
         self.add("archive.example")
+        self.assertEqual(panel._draft["archive.example"], EXAMPLE["archive.example"])
+        panel._dns_dialog.reject()
+        self.assertEqual(panel._draft["archive.example"], EXAMPLE["archive.example"])
+        self.add("archive.example")
+        self.stage_review()
         wanted = {**EXAMPLE, "new.example": ["192.0.2.81", "203.0.113.15"],
                   "192.0.2.10": [], "archive.example": ["192.0.2.28", "203.0.113.15"]}
         self.assertEqual(panel._draft, wanted)
@@ -155,9 +201,107 @@ class SiteSmoke(unittest.TestCase):
         self.sites.on_apply = during_apply
         panel._apply_button.click()
         QApplication.processEvents()
-        self.assertEqual(self.sites.calls, [("snapshot",), ("apply", "site-1", wanted)])
+        self.assertEqual(self.sites.calls, [("snapshot",), ("snapshot",), ("apply", "site-1", wanted)])
         self.assertFalse(panel._apply_button.isEnabled())
         self.assertIn("служба", panel._status.text().lower())
+
+    def test_live_route_refresh_preserves_search_and_selection(self):
+        panel = self.panel
+        panel._search.setText("archive")
+        panel._table.selectRow(0)
+        self.sites.routes["archive.example"] = ("error", "Через VPN", "Изменился интерфейс")
+        panel._refresh_routes()
+        self.assertEqual(panel._search.text(), "archive")
+        self.assertEqual(panel._selected_keys(), ["archive.example"])
+        self.assertEqual(panel._table.item(0, 3).text(), "Через VPN")
+        self.assertEqual(panel._table.item(0, 3).toolTip(), "Изменился интерфейс")
+        self.window._tabs.setCurrentIndex(0)
+        panel._refresh_routes()
+        self.assertEqual(self.sites.route_calls, [EXAMPLE])
+        self.window._tabs.setCurrentIndex(1)
+        self.add("192.0.2.10")
+        self.assertEqual(panel._table.item(0, 3).text(), "Черновик")
+        panel._refresh_routes()
+        self.assertEqual(self.sites.route_calls, [EXAMPLE])
+
+    def test_manual_dns_check_previews_shared_addresses_then_stages(self):
+        panel = self.panel
+        panel._check_dns_automatically()
+        self.assertEqual(self.sites.resolve_calls, [])
+        self.assertFalse(self.settings.contains("sites/watchDns"))
+        panel._dns_button.click()
+        self.assertFalse(panel.busy)
+        self.wait_for_dns()
+        self.assertEqual(self.sites.resolve_calls, ["archive.example", "status.example"])
+        self.assertEqual(panel._draft, EXAMPLE)
+        self.assertIsNone(panel._dns_dialog)
+        self.assertIn("Нет ответа: 1", panel._dns_info.text())
+        panel._dns_button.click()
+        preview = panel._dns_dialog.findChild(QPlainTextEdit).toPlainText()
+        for expected in ["Было:", "Стало:", "Добавятся:", "Удалятся:", "192.0.2.21 — status.example",
+                         "198.51.100.86 — 198.51.100.0/24"]:
+            self.assertIn(expected, preview)
+        self.stage_review()
+        wanted = {**EXAMPLE, "archive.example": ["192.0.2.28", "203.0.113.15"]}
+        self.assertEqual(panel._draft, wanted)
+        self.assertEqual(self.sites.calls, [("snapshot",), ("snapshot",)])
+        panel._apply_button.click()
+        QApplication.processEvents()
+        self.assertEqual(self.sites.calls[-1], ("apply", "site-1", wanted))
+
+    def test_dns_stage_discards_stale_snapshot(self):
+        panel = self.panel
+        panel._dns_button.click()
+        self.wait_for_dns()
+        panel._dns_button.click()
+        self.sites.revision = "site-external"
+        self.sites.sites = {"archive.example": ["192.0.2.50"]}
+        self.stage_review()
+        self.assertEqual(panel._draft, self.sites.sites)
+        self.assertFalse(panel._apply_button.isEnabled())
+        self.assertIn("изменились", panel._dns_info.text())
+
+    def test_dns_watcher_is_opt_in_and_does_not_block_edits_or_closing(self):
+        panel = self.panel
+        release = Event()
+        self.sites.resolve_wait = release
+        panel._dns_watch.click()
+        self.assertTrue(self.settings.value("sites/watchDns", type=bool))
+        self.assertTrue(panel._dns_timer.isActive())
+        self.assertIsNotNone(panel._dns_scan)
+        try:
+            self.assertTrue(panel._entry.isEnabled())
+            self.assertTrue(self.window._tabs.isTabEnabled(0))
+            self.assertTrue(self.window.close())
+            self.window.show()
+            panel._dns_watch.click()
+            self.assertFalse(self.settings.value("sites/watchDns", type=bool))
+            self.assertFalse(panel._dns_timer.isActive())
+        finally:
+            release.set()
+            self.wait_for_dns()
+        self.assertEqual(panel._draft, EXAMPLE)
+        self.assertFalse(panel._dns_pending)
+        self.assertIsNone(panel._dns_dialog)
+        self.assertEqual(self.sites.calls, [("snapshot",)])
+
+    def test_saved_opt_in_checks_in_background_without_opening_review(self):
+        self.settings.setValue("sites/watchDns", True)
+        sites = FakeSites()
+        window = open_window(FakeBackend(), sites)
+        self.addCleanup(window.close)
+        self.panel = window._site_panel
+        self.assertTrue(self.panel._dns_watch.isChecked())
+        self.assertTrue(self.panel._dns_timer.isActive())
+        self.assertEqual(sites.resolve_calls, [])
+        window._tabs.setCurrentIndex(0)
+        self.panel._check_dns_automatically()
+        self.wait_for_dns()
+        self.assertEqual(sites.resolve_calls, ["archive.example", "status.example"])
+        self.assertIn("archive.example", self.panel._dns_pending)
+        self.assertIsNone(self.panel._dns_dialog)
+        self.assertEqual(self.panel._draft, EXAMPLE)
+        self.assertEqual(sites.calls, [("snapshot",)])
 
     def test_stale_snapshot_keeps_draft_then_reset_loads_new_revision(self):
         panel = self.panel
@@ -280,7 +424,7 @@ class SiteSmoke(unittest.TestCase):
                 self.assertEqual(panel._sites.calls, [("snapshot",)])
 
 
-class SiteSessionSmoke(unittest.TestCase):
+class SiteSessionSmoke(IsolatedSettings):
     def test_standalone_session_refreshes_and_only_applies_on_request(self):
         sites = FakeSites()
         window = SiteSessionWindow(sites)
@@ -342,6 +486,9 @@ if __name__ == "__main__":
     app.setStyle("Fusion")
     result = unittest.main(exit=False).result
     if result.wasSuccessful():
-        render_preview()
-        render_session_preview()
+        with TemporaryDirectory() as directory:
+            settings = QSettings(str(Path(directory) / "preview.ini"), QSettings.Format.IniFormat)
+            with patch("sitepanel.QSettings", return_value=settings):
+                render_preview()
+                render_session_preview()
     raise SystemExit(not result.wasSuccessful())

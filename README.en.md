@@ -4,7 +4,9 @@ Amnezia Live is an unofficial Windows editor for AmneziaVPN split-tunneling exce
 
 [Русский](README.md) · [Changelog](CHANGELOG.md#english) · [License](LICENSE.txt) · [Third-party notices](docs/THIRD_PARTY.md)
 
-![Portable Sites and IP editor with example domains and addresses](docs/sites.png)
+This README describes version 1.4.0 in the source code. Published installers are available on the [Releases page](https://github.com/dialapus/amnezia-live/releases).
+
+![Sites and IP tab with example entries](docs/sites.png)
 
 ## Compatibility
 
@@ -12,23 +14,41 @@ The tested configuration is **Windows 11 x64** with **AmneziaVPN 5.1.1.10 x64**,
 
 ## Set up
 
-Download `AmneziaLive-Setup-1.3.0-x64.exe` from **Releases** on GitHub. The installer is unsigned. Run it from the Windows account that will use the editor and approve UAC under that same account. Setup installs the Amnezia Live Routes service, which runs automatically as `LocalSystem`. After setup, launch `AmneziaLive.exe` from `C:\Program Files\Amnezia Live` normally. The service handles site route changes without additional UAC prompts.
+Download the x64 installer from [Releases](https://github.com/dialapus/amnezia-live/releases) or [build it from source](#build-and-test). The installer is unsigned. Verify its SHA-256 against the build checksum before running it. Run it from the Windows account that will use the editor and approve UAC under that same account. Setup installs the Amnezia Live Routes service, which runs automatically as `LocalSystem`. In version 1.4.0, launch **Amnezia Live** from the **Start** menu. The service handles site route changes without additional UAC prompts.
 
-To uninstall, close the editor and run the **same installer** with `--uninstall` from that account. This requires administrator approval and removes the service and its temporary rules. Your saved AmneziaVPN lists and local backups remain.
+Before upgrading or uninstalling, close the editor in all Windows sessions. If setup detects active temporary Amnezia Live routes, remove the corresponding temporary exclusions or postpone installation until the VPN session ends. To upgrade from 1.3.0, run the 1.4.0 installer over the existing installation. Setup does not restart the PC automatically.
+
+To uninstall version 1.4.0, select **Amnezia Live** in **Settings → Apps → Installed apps**. Uninstall requires administrator approval. Your saved AmneziaVPN lists and local history remain. In version 1.3.0, launch `AmneziaLive.exe` from `C:\Program Files\Amnezia Live`. To remove 1.3.0, close the editor and run that version's installer with `--uninstall` from the account used for installation.
+
+Select **Обновления** (Updates) to check the latest public GitHub release. The editor compares versions and offers to open the release page when a newer version is available. Download and run the installer manually.
 
 For portable use, [build the app](#build-and-test), keep the entire `.build\release\AmneziaLive` folder together, and run `AmneziaLive.exe` alongside `_internal`. Portable site route changes prompt for UAC. To make several site edits with one prompt, open **Один UAC на сеанс** (one UAC prompt per session) before editing or launch the portable app with `--sites-session`. Close the administrator session window when finished. Applied rules can remain active until you remove them or the VPN session changes. App edits use the AmneziaVPN service without a UAC prompt in either mode.
 
 ## Edit exceptions
 
 1. Keep AmneziaWG connected. Open **Приложения** (Apps) or **Сайты и IP** (Sites and IP).
-2. In Apps, add a local `.exe` on NTFS or remove an existing entry. Keep at least one app in the list. In Sites and IP, add an HTTP(S) URL, an exact domain, or a public IPv4 address. Add subdomains individually. Existing subnet entries are read-only.
+2. In Apps, add a local `.exe` on NTFS, choose one through **Из запущенных…** (From running apps), or remove an existing entry. Keep at least one app in the list. In Sites and IP, add an HTTP(S) URL, an exact domain, or a public IPv4 address. Add subdomains individually. Existing subnet entries are read-only.
 3. Select **Применить** (Apply) to save and apply changes for the current tab. Check with a new connection. Restart the affected app if it keeps using an existing connection.
 
-For domain entries, Amnezia Live takes the hostname and saves the system DNS result for public IPv4 addresses at the time of the edit. Add the domain again to refresh DNS. URL paths and ports do not limit the route. IPv6 connections and connections to different addresses may still use the VPN.
+Optionally enable **Ctrl+Alt+F8** on the Apps tab. While the editor is open, press the shortcut in the window of the app you want to add. The app goes into the draft until you select **Применить** (Apply).
+
+![Apps tab](docs/apps.png)
+
+### Routes and DNS
+
+The **Маршрут** (Route) column shows the interface Windows selects for each saved IPv4 address. The editor refreshes the status about every 10 seconds while the tab is visible and has no draft changes. An entry can show direct, VPN, or mixed routing across its addresses. The editor also reports other interfaces and unconfirmed routes. Subnet entries show the entry type without inferring a route for the entire subnet. The status describes Windows routing. Use a new connection to check whether a site is reachable.
+
+For domain entries, Amnezia Live takes the hostname and saves the system DNS result for public IPv4 addresses at the time of the edit. Select **Проверить DNS** (Check DNS) to compare the addresses manually. Optionally enable **Следить за DNS** (Watch DNS) to check saved domains every five minutes while the editor is open, up to 32 domains per batch. Review the addresses to add or remove, select the domains you want, and choose **В черновик** (Add to draft). Then select **Применить** (Apply) on the tab. URL paths and ports do not limit the route. IPv6 connections and connections to different addresses may still use the VPN.
 
 **A direct IPv4 route applies to every app and site using that address.** Services reached directly can see your regular public IP address. Remove the relevant entries and apply to undo an exception. A shared IP stays direct if another entry still uses it.
 
-Changes are saved to the current Windows account's AmneziaVPN lists. One previous version of each edited list is kept in `%LOCALAPPDATA%\AmneziaLive`. AmneziaVPN may display a cached list until it restarts. Refresh the editor and check new connections after changing networks or reconnecting the VPN.
+AmneziaVPN may display a cached list until it restarts. Refresh the editor and check new connections after changing networks or reconnecting the VPN.
+
+### List history
+
+The editor saves the previous list before an edit. It retains up to 20 recent snapshots per VPN profile and list type and skips consecutive duplicates. History is stored locally and protected by Windows DPAPI in the `CurrentUser` scope. The editor starts collecting history with edits in 1.4.0. Backups from earlier versions are not imported.
+
+Select **История** (History) on the relevant tab, choose a snapshot, and preview which entries will be added, changed, or removed. Select **Восстановить** (Restore) to apply the snapshot.
 
 ## Build and test
 
@@ -41,7 +61,7 @@ Use Windows x64, PowerShell 7, and Python 3.12 x64 on `PATH`. Run these commands
 
 `Build.ps1` installs pinned dependencies into `.build\venv`, runs the tests, and builds the portable folder at `.build\release\AmneziaLive`. `Test.ps1` runs Python tests and offscreen UI checks using the prepared virtual environment.
 
-For the installer, also install the Visual C++ x64 build tools, Windows SDK, and x64 .NET Framework 4.x C# compiler. Run `.\Package.ps1` to build and test the app and native service and write `.build\AmneziaLive-Setup-1.3.0-x64.exe`.
+For the installer, also install the Visual C++ x64 build tools, Windows SDK, and x64 .NET Framework 4.x C# compiler. Run `.\Package.ps1` to build and test the app and native service and write the installer and its SHA-256 checksum to `.build`.
 
 ## Attribution and license
 

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import socket
 import subprocess
-import tempfile
+import history
 import time
 from urllib.parse import urlsplit
 
@@ -75,7 +75,7 @@ def targets(mapping):
     return ips, ranges
 
 
-def changes(old, new):
+def changes(old, new, *, historical=False):
     if old == new:
         raise ValueError('Список уже совпадает с настройками.')
     for name in set(old) | set(new):
@@ -86,8 +86,11 @@ def changes(old, new):
         if name in new:
             canonical, literal = normalize(name)
             values = new[name]
+            if historical and isinstance(values, str):
+                values = [values] if values else []
             if (canonical != name or not isinstance(values, list) or
-                    (literal and values) or (not literal and not 1 <= len(values) <= 64) or
+                    (literal and values) or len(values) > 64 or
+                    (not literal and not values and not historical) or
                     len(set(values)) != len(values)):
                 raise ValueError('Некорректная запись сайта или IP.')
             for ip in values:
@@ -158,7 +161,10 @@ def prepare(expected, new, *, remember=None):
     current = link()
     if revision(raw, current) != expected:
         raise RuntimeError('Список или подключение изменились. Обновите данные.')
-    add, remove = changes(old, new)
+    legacy = any(old.get(key) != value and (isinstance(value, str) or
+                 (value == [] and not re.fullmatch('[0-9.]+', key)))
+                 for key, value in new.items())
+    add, remove = changes(old, new, historical=legacy and history.contains_sites(new, current.state.profile))
     if (add or remove) and (add | remove) & protected():
         raise RuntimeError('Выбран адрес DNS или постоянного маршрута Windows.')
     table = routes.rows()
@@ -178,22 +184,13 @@ class Incomplete(RuntimeError):
     pass
 
 
-def save_backup(directory, raw):
-    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as backup:
-        temp = Path(backup.name)
-        backup.write(raw)
-    if temp.read_bytes() != raw:
-        raise RuntimeError('Не удалось проверить копию настроек.')
-    temp.replace(directory / 'previous-sites.bin')
-
-
 def apply_installed(current, raw, draft, add, remove):
     """Only the unprivileged GUI writes HKCU. The service owns the route lease."""
     from routeclient import Pipe, Uncertain, RolledBack
     updated = encode_sites(draft)
     with locked() as directory:
         assert_current(current, raw)
-        save_backup(directory, raw)
+        history.remember(directory, 'sites', raw, current.state.profile)
         with Pipe() as pipe:
             pipe.begin(current, add, remove, raw, updated)
             wrote = False
@@ -233,7 +230,7 @@ def commit(expected, new, permits=None):
         missing = set()
         current, raw, add, remove = prepare(expected, new, remember=missing)
         updated = encode_sites(new)
-        save_backup(directory, raw)
+        history.remember(directory, 'sites', raw, current.state.profile)
         idx, gw = current.state.physical, current.gateway
         created, deleted = set(), {}
         written = False
@@ -343,6 +340,43 @@ def maintain(current, ips, permits=None):
             continue
 
 
+def route_status(mapping, current):
+    """Report Windows' chosen IPv4 interface without probing external sites."""
+    cache = {}
+    result = {}
+    for key, value in mapping.items():
+        if '/' in key:
+            result[key] = ('unknown', 'Подсеть', 'У разных адресов внутри подсети могут быть разные маршруты.')
+            continue
+        addresses = ([key] if re.fullmatch('[0-9.]+', key) else
+                     [value] if isinstance(value, str) else value)
+        details = []
+        statuses = set()
+        for ip in dict.fromkeys(addresses):
+            if not ip:
+                continue
+            if ip not in cache:
+                try:
+                    index = routes.best(ip)
+                    if index == current.state.physical:
+                        cache[ip] = 'Напрямую'
+                    elif index == current.state.vpn:
+                        cache[ip] = 'Через VPN'
+                    else:
+                        cache[ip] = 'Другой интерфейс'
+                except (OSError, RuntimeError, ValueError):
+                    cache[ip] = 'Ошибка проверки'
+            statuses.add(cache[ip])
+            details.append(f'{ip} — {cache[ip]}')
+        if not details:
+            result[key] = ('unknown', 'Нет IPv4', 'Обновите DNS для этого домена.')
+            continue
+        detail = '\n'.join(details) + '\nМаршрут Windows для IPv4. Доступность сайта и правила отдельных программ не проверялись.'
+        label = next(iter(statuses)) if len(statuses) == 1 else 'Разные маршруты'
+        result[key] = ('ok' if label == 'Напрямую' else 'error', label, detail)
+    return result
+
+
 class SiteBackend:
     resolve = staticmethod(resolve)
 
@@ -350,12 +384,18 @@ class SiteBackend:
         self.editor = editor
         self.service = service
 
+    def route_status(self, mapping):
+        current = link(monitor=True)
+        if read_sites()[0] != mapping:
+            return {key: ('unknown', 'Обновите список', 'Список исключений изменился.') for key in mapping}
+        return route_status(mapping, current)
+
     def snapshot(self):
         sites, raw = read_sites()
         try:
             current = link()
-            ips, _ = targets(sites)
-            missing = sum(routes.best(ip) != current.state.physical for ip in ips)
+            statuses = route_status(sites, current)
+            missing = sum(level == 'error' for level, _, _ in statuses.values())
             message = ('Сеанс открыт. Можно применять изменения без повторного запроса UAC.'
                        if self.editor else 'Список из AmneziaVPN. Изменение маршрутов потребует подтверждения Windows.')
             if self.service:
@@ -364,8 +404,9 @@ class SiteBackend:
                     pipe.ping()
                 message = 'Служба Amnezia Live подключена. Изменения применяются без запроса UAC.'
             if missing:
-                message = f'Через основной адаптер не идут {missing} адресов из списка. Проверьте маршруты.'
-            return dict(sites=sites, revision=revision(raw, current), online=True, can_apply=True, message=message)
+                message = f'Проверьте маршруты. Записей с отклонениями — {missing}.'
+            return dict(sites=sites, revision=revision(raw, current), online=True, can_apply=True,
+                        profile=current.state.profile, routes=statuses, message=message)
         except (ValueError, OSError, RuntimeError) as exc:
             return dict(sites=sites, revision='', online=False, can_apply=False, message=str(exc))
 

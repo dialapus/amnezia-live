@@ -23,8 +23,8 @@ class InstalledSiteTests(unittest.TestCase):
 
     def setUp(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
-        self.backup = directory / 'previous-sites.bin'
-        self.state = SimpleNamespace(physical=5, vpn=14, tunnel=123)
+        self.history = self.mock(s.history, 'remember')
+        self.state = SimpleNamespace(physical=5, vpn=14, tunnel=123, profile='c' * 64)
         self.gateway = '192.168.7.1'
         self.current = s.Link(self.state, self.gateway)
         self.original = self.raw = encode_sites({})
@@ -72,7 +72,7 @@ class InstalledSiteTests(unittest.TestCase):
             nonlocal proposed
             self.assertEqual(current, self.current)
             self.assertEqual(self.raw, raw)
-            self.assertEqual(self.backup.read_bytes(), raw)
+            self.assertEqual(self.history.call_args.args[1:], ('sites', raw, self.state.profile))
             proposed = updated
             self.direct.difference_update(remove)
             self.direct.update(add)
@@ -108,7 +108,7 @@ class InstalledSiteTests(unittest.TestCase):
         self.assertEqual(added['sites'], self.draft)
         self.assertEqual(self.raw, self.updated)
         self.assertEqual(self.best_interface(IP), self.state.physical)
-        self.assertEqual(self.backup.read_bytes(), self.original)
+        self.assertEqual(self.history.call_args.args[2], self.original)
 
         second = s.SiteBackend(service=True)
         reopened = second.snapshot()
@@ -118,7 +118,7 @@ class InstalledSiteTests(unittest.TestCase):
         self.assertEqual(removed['revision'], initial['revision'])
         self.assertEqual(self.raw, self.original)
         self.assertEqual(self.best_interface(IP), self.state.vpn)
-        self.assertEqual(self.backup.read_bytes(), self.updated)
+        self.assertEqual(self.history.call_args.args[2], self.updated)
         self.assertEqual(self.replace.call_args_list,
                          [call(self.original, self.updated), call(self.updated, self.original)])
         self.assertEqual([client.mock_calls for client in self.connections], [
@@ -202,7 +202,7 @@ class InstalledSiteTests(unittest.TestCase):
             self.apply()
         self.pipe.assert_not_called()
         self.replace.assert_not_called()
-        self.assertFalse(self.backup.exists())
+        self.history.assert_not_called()
 
     def test_stale_list_at_transaction_entry_never_starts_pipe(self):
         self.raw = encode_sites({'other.test': ['1.1.1.1']})
@@ -210,7 +210,7 @@ class InstalledSiteTests(unittest.TestCase):
             s.apply_installed(self.current, self.original, self.draft, {IP}, set())
         self.pipe.assert_not_called()
         self.replace.assert_not_called()
-        self.assertFalse(self.backup.exists())
+        self.history.assert_not_called()
 
     def test_protected_address_never_reaches_service(self):
         self.protected.return_value = {IP}
@@ -218,4 +218,4 @@ class InstalledSiteTests(unittest.TestCase):
             self.apply()
         self.pipe.assert_not_called()
         self.replace.assert_not_called()
-        self.assertFalse(self.backup.exists())
+        self.history.assert_not_called()

@@ -9,8 +9,9 @@ from network import session
 from window import MainWindow, SiteSessionWindow
 from sites import SiteBackend, protected
 from elevation import worker, SiteSession, open_session, user_fingerprint
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QTimer
 from routeclient import installed
+from updates import VERSION
 
 
 def main():
@@ -37,7 +38,7 @@ def main():
         os.environ['QT_QPA_PLATFORM'] = 'offscreen'
     app = QApplication([sys.argv[0]])
     app.setApplicationName('Amnezia Live')
-    app.setApplicationVersion('1.3.0')
+    app.setApplicationVersion(VERSION)
     app.setStyle('Fusion')
     app.setWindowIcon(QIcon(str(Path(__file__).with_name('app.ico'))))
     if elevated or check_session:
@@ -71,7 +72,7 @@ def main():
     window = MainWindow(Backend(), SiteBackend(service=local_service),
                         open_session=None if local_service else open_session)
     if local_service and args == ['--sites-session']:
-        window._tabs.setCurrentIndex(1)
+        QTimer.singleShot(0, window, lambda: window._tabs.setCurrentIndex(1))
     if check:
         protected()
         app.processEvents()

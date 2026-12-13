@@ -79,6 +79,17 @@ class SitePlanning(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '128'):
             s.changes(old, {**new, '9.9.9.9': []})
 
+    def test_verified_history_keeps_legacy_address_formats(self):
+        standard = {'old.example': [NEW_IP]}
+        for legacy, ips in ((OLD_IP, {OLD_IP}), ([], set()), ('', set())):
+            original = {'old.example': legacy}
+            self.assertEqual(s.changes(standard, original, historical=True), (ips, {NEW_IP}))
+            self.assertEqual(s.changes(original, standard), ({NEW_IP}, ips))
+            with self.assertRaises(ValueError):
+                s.changes(standard, original)
+        with self.assertRaises(ValueError):
+            s.changes(standard, {'old.example': '10.0.0.1'}, historical=True)
+
     def test_cidr_protected_from_edits_and_overlapping_route_deltas(self):
         old = {'8.8.8.0/24': 'legacy value', 'old.example': [OLD_IP]}
         self.assertEqual(s.targets(old), ({OLD_IP}, {IPv4Network('8.8.8.0/24')}))
@@ -101,7 +112,8 @@ class SiteTransactions(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.directory = Path(folder.name)
-        self.state = SimpleNamespace(physical=5, vpn=14, tunnel=123)
+        self.state = SimpleNamespace(physical=5, vpn=14, tunnel=123, profile='b' * 64)
+        self.remember = self.mock(s.history, 'remember')
         self.gateway = '192.168.7.1'
         self.old = {'old.example': OLD_IP}
         self.new = {'new.example': [NEW_IP]}
@@ -151,20 +163,20 @@ class SiteTransactions(unittest.TestCase):
         self.create.assert_not_called()
         self.delete.assert_not_called()
         self.replace.assert_not_called()
-        self.assertFalse((self.directory / 'previous-sites.bin').exists())
+        self.remember.assert_not_called()
 
     def assert_restored(self):
         self.assertEqual(self.raw, self.original)
         self.assertEqual(self.table[OLD_IP].lifetime, s.INFINITE)
         self.assertEqual(set(self.table), {'0.0.0.0', OLD_IP})
 
-    def test_commit_updates_routes_saves_raw_backup_and_reads_back(self):
+    def test_commit_updates_routes_saves_history_and_reads_back(self):
         current, created = self.commit()
         self.assertEqual(current, s.Link(self.state, self.gateway))
         self.assertEqual(created, {NEW_IP})
         self.assertEqual(self.raw, self.updated)
-        self.assertEqual((self.directory / 'previous-sites.bin').read_bytes(), self.original)
-        self.assertEqual({path.name for path in self.directory.iterdir()}, {'previous-sites.bin'})
+        self.remember.assert_called_once_with(self.directory, 'sites', self.original, self.state.profile)
+        self.assertEqual(list(self.directory.iterdir()), [])
         self.assertEqual(set(self.table), {'0.0.0.0', NEW_IP})
         self.create.assert_called_once_with(NEW_IP, 5, self.gateway, s.LEASE)
         self.delete.assert_called_once_with(OLD_IP, 5, self.gateway)

@@ -2,6 +2,7 @@ import os
 import sys
 import unittest
 import tempfile
+from types import SimpleNamespace
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
@@ -15,7 +16,8 @@ class LiveTransactions(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.state = 'initial'
+        self.state = SimpleNamespace(profile='a' * 64)
+        self.remember = self.enterContext(patch.object(b.history, 'remember'))
         self.old = [r'C:\Example\example.exe']
         self.want = self.old + [r'C:\Apps\other.exe']
         self.raw = encode_apps(self.old)
@@ -55,6 +57,8 @@ class LiveTransactions(unittest.TestCase):
         self.assertEqual(self.go()['paths'], self.want)
         self.assertEqual(self.calls, [self.want])
         self.assertEqual(self.raw, encode_apps(self.want))
+        self.remember.assert_called_once()
+        self.assertEqual(self.remember.call_args.args[1:], ('apps', encode_apps(self.old), self.state.profile))
 
     def test_stale_before(self):
         self.state = 'new'
