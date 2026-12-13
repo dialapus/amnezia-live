@@ -1,0 +1,11 @@
+.build/
+__pycache__/
+*.py[cod]
+*.spec
+*.bin
+*.zip
+*.exe
+*.log
+.env
+.venv/
+tests/*preview*.png
