@@ -2,12 +2,11 @@ import ntpath
 import os
 import re
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
-    QCheckBox,
     QFileDialog,
     QFrame,
     QHeaderView,
@@ -25,6 +24,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from livecontrols import Switch, icon
+from theme import ConnectionLabel, action, apply_theme, notice, table_style
 from sitepanel import SitePanel
 import history
 import processpicker
@@ -61,57 +62,6 @@ def _restore_history(panel, kind):
 
 MAX_APPS = 128
 MAX_PATH_LENGTH = 255
-
-STYLESHEET = """
-            QMainWindow, #windowContent, #siteContent { background: #f4f7f7; color: #18282b; }
-            QTabWidget#navigation::pane { border: 0; border-top: 1px solid #d5e1e0; }
-            QTabWidget#navigation::tab-bar { left: 24px; }
-            QTabBar::tab { min-width: 100px; color: #4d6266; background: #f4f7f7;
-                border-bottom: 2px solid transparent; padding: 10px 12px 8px; font-weight: 600; }
-            QTabBar::tab:hover { color: #07574c; background: #edf6f5; }
-            QTabBar::tab:selected { color: #07574c; border-bottom-color: #087568; }
-            QTabBar::tab:disabled { color: #647779; }
-            QLabel { color: #18282b; }
-            QLabel#title { font-size: 25px; font-weight: 700; }
-            QLabel#secondary, QLabel#empty { color: #4d6266; }
-            QLabel#connection { background: #e5eaea; color: #3d5255;
-                border-radius: 11px; padding: 4px 10px; font-weight: 600; }
-            QLabel#connection[online="true"] { background: #dcefeb; color: #07574c; }
-            QLabel#notes { background: #e8f1f0; color: #344f52;
-                border-radius: 8px; padding: 8px 11px; }
-            QLabel#status { color: #3e5659; }
-            QLabel#status[level="warning"] { color: #77450b; }
-            QLabel#status[level="error"] { color: #9a2f2d; }
-            QFrame#applications, QFrame#siteList { background: #ffffff; border: 1px solid #d5e1e0;
-                border-radius: 9px; }
-            QLineEdit { color: #20383b; background: #ffffff; border: 1px solid #cbd9d8;
-                border-radius: 6px; padding: 6px 9px; min-height: 18px; }
-            QLineEdit:focus { border: 2px solid #218b7e; padding: 5px 8px; }
-            QLineEdit:disabled { background: #eef2f2; color: #647779; }
-            QTableWidget { background: #ffffff; color: #1f3437; border: 0;
-                border-bottom-left-radius: 9px; border-bottom-right-radius: 9px;
-                selection-background-color: #d5ece8; selection-color: #143d37; }
-            QTableWidget::item { padding-left: 10px; }
-            QHeaderView { background: #edf3f3; }
-            QHeaderView::section { color: #3e5557; background: #edf3f3; border: 0;
-                border-bottom: 1px solid #d5e1e0; padding: 6px 10px; font-weight: 600; }
-            QPushButton { color: #20383b; background: #ffffff; border: 1px solid #cbd9d8;
-                border-radius: 6px; padding: 6px 12px; min-height: 18px; }
-            QPushButton:hover { background: #edf6f5; border-color: #88b3ad; }
-            QPushButton:pressed { background: #d9ebe9; }
-            QPushButton:focus, QPushButton#primary:focus { border: 2px solid #218b7e;
-                padding: 5px 11px; }
-            QPushButton:disabled { color: #647779; background: #eef2f2;
-                border-color: #dce5e4; }
-            QPushButton#primary { color: #ffffff; background: #087568; border-color: #087568;
-                font-weight: 700; min-width: 90px; }
-            QPushButton#primary:hover { background: #056459; }
-            QPushButton#primary:pressed { background: #054f47; }
-            QPushButton#primary:disabled { color: #4e6766; background: #dce9e7;
-                border-color: #dce9e7; }
-            QProgressBar { background: #deebe9; border: 0; border-radius: 2px; }
-            QProgressBar::chunk { background: #087568; border-radius: 2px; }
-        """
 
 
 def _path_key(path):
@@ -155,7 +105,7 @@ class MainWindow(QMainWindow):
         self._updates = None
 
         self.setWindowTitle("Amnezia Live · Исключения приложений")
-        self.setFont(QFont("Segoe UI", 10))
+        apply_theme(self)
         self.resize(900, 580)
         self.setMinimumSize(760, 510)
         self._build(sites, open_session)
@@ -169,24 +119,35 @@ class MainWindow(QMainWindow):
             self.setCentralWidget(root)
         else:
             self.setWindowTitle("Amnezia Live · Исключения VPN")
-            self.resize(940, 685)
+            self.resize(980, 738)
             self.setMinimumSize(760, 590)
             self._tabs = QTabWidget()
             self._tabs.setObjectName("navigation")
             self._tabs.setAccessibleName("Тип исключений VPN")
-            self.setCentralWidget(self._tabs)
-            self._tabs.addTab(root, "Приложения")
+            shell = QWidget()
+            shell.setObjectName("windowContent")
+            frame = QVBoxLayout(shell)
+            frame.setContentsMargins(24, 20, 24, 20)
+            frame.addWidget(self._tabs)
+            self.setCentralWidget(shell)
+            self._tabs.setIconSize(QSize(20, 20))
+            self._tabs.tabBar().setCursor(Qt.PointingHandCursor)
+            self._tabs.tabBar().setDrawBase(False)
+            self._tabs.addTab(root, icon("apps", "#FDBA74"), "Приложения")
             self._site_panel = SitePanel(sites, lambda: self._busy, open_session=open_session)
-            self._tabs.addTab(self._site_panel, "Сайты и IP")
+            self._tabs.addTab(self._site_panel, icon("globe"), "Сайты и IP")
             self._site_panel.dns_pending_changed.connect(self._dns_pending)
             tools = QWidget()
             tool_layout = QHBoxLayout(tools)
-            tool_layout.setContentsMargins(0, 2, 24, 2)
+            tool_layout.setContentsMargins(0, 1, 0, 1)
+            tool_layout.setSpacing(2)
             self._history_button = QPushButton("История")
+            action(self._history_button, "history", "plain")
             self._history_button.setToolTip("Сохранённые списки и восстановление для текущей вкладки")
             self._history_button.clicked.connect(self._history)
             tool_layout.addWidget(self._history_button)
             self._updates_button = QPushButton("Обновления")
+            action(self._updates_button, "update", "plain")
             self._updates_button.setToolTip(f"Amnezia Live {VERSION} · Проверить новую версию на GitHub")
             self._updates_button.clicked.connect(self._check_updates)
             tool_layout.addWidget(self._updates_button)
@@ -194,18 +155,20 @@ class MainWindow(QMainWindow):
             self._tabs.currentChanged.connect(self._activate_tab)
             self._site_panel.busy_changed.connect(self._sync_operations)
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(12)
+        if sites is not None:
+            layout.setContentsMargins(0, 18, 0, 0)
+        else:
+            layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(10)
 
         heading = QHBoxLayout()
         heading.addWidget(_label("Приложения напрямую", "title"), 1)
-        self._connection = _label("Проверка подключения", "connection")
+        self._connection = ConnectionLabel()
         heading.addWidget(self._connection)
         layout.addLayout(heading)
 
         intro = _label(
-            "После применения эти программы будут выходить в интернет без VPN. "
-            "Остальные маршруты не меняются.",
+            "Программы из списка будут подключаться к интернету в обход VPN.",
             "secondary",
         )
         intro.setWordWrap(True)
@@ -214,28 +177,32 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("applications")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.setContentsMargins(8, 0, 8, 10)
         card_layout.setSpacing(0)
 
         toolbar = QHBoxLayout()
-        toolbar.setContentsMargins(12, 10, 12, 10)
+        toolbar.setContentsMargins(4, 12, 6, 8)
         toolbar.setSpacing(8)
-        self._add_button = QPushButton("Добавить .exe…")
+        self._add_button = QPushButton("Добавить .exe")
+        action(self._add_button, "plus", "accent")
         self._add_button.clicked.connect(self._choose_files)
         toolbar.addWidget(self._add_button)
         self._running_button = QPushButton("Из запущенных…")
+        action(self._running_button, "running")
         self._running_button.clicked.connect(self._running_apps)
         toolbar.addWidget(self._running_button)
-        self._remove_button = QPushButton("Удалить выбранные")
+        self._remove_button = QPushButton("Удалить")
+        action(self._remove_button, "trash", "danger")
+        self._remove_button.setAccessibleName("Удалить выбранные приложения")
         self._remove_button.clicked.connect(self._remove_selected)
         toolbar.addWidget(self._remove_button)
         toolbar.addStretch()
-        self._hotkey = QCheckBox("Ctrl+Alt+F8")
+        self._hotkey = Switch("Ctrl+Alt+F8")
         self._hotkey.setToolTip("Пока редактор открыт, добавить активную программу в черновик")
         self._hotkey.toggled.connect(self._toggle_hotkey)
         toolbar.addWidget(self._hotkey)
-        self._count = _label("", "secondary")
-        toolbar.addWidget(self._count)
+        self._count = _label("", "count")
+        toolbar.addWidget(self._count, 0, Qt.AlignVCenter)
         card_layout.addLayout(toolbar)
 
         self._table = QTableWidget(0, 2)
@@ -247,9 +214,9 @@ class MainWindow(QMainWindow):
         self._table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self._table.setShowGrid(False)
         self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(32)
+        table_style(self._table)
         self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self._table.horizontalHeader().resizeSection(0, 185)
+        self._table.horizontalHeader().resizeSection(0, 246)
         self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self._table.itemSelectionChanged.connect(self._update_controls)
 
@@ -262,18 +229,15 @@ class MainWindow(QMainWindow):
         card_layout.addWidget(self._used_paths, 1)
         layout.addWidget(card, 1)
 
-        notes = _label(
-            "Сайты увидят ваш обычный IP. Если соединение не сменилось, перезапустите выбранную программу. "
-            "Окно AmneziaVPN может показывать старый список до перезапуска клиента.",
-            "notes",
-        )
-        notes.setWordWrap(True)
-        layout.addWidget(notes)
+        layout.addWidget(notice(
+            "Сайты увидят ваш обычный IP. Если маршрут не сменился, перезапустите выбранную программу. "
+            "До перезапуска AmneziaVPN может показывать прежний список."
+        ))
 
         self._status = _label("", "status")
         self._status.setWordWrap(True)
         self._status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._status.setMinimumHeight(42)
+        self._status.setMinimumHeight(22)
         layout.addWidget(self._status)
         self._progress = QProgressBar()
         self._progress.setAccessibleName("Выполнение операции")
@@ -286,21 +250,24 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         self._refresh_button = QPushButton("Обновить")
+        action(self._refresh_button, "refresh", "plain")
         self._refresh_button.clicked.connect(self._refresh)
         actions.addWidget(self._refresh_button)
         actions.addStretch()
         self._reset_button = QPushButton("Отменить изменения")
+        action(self._reset_button, "", "plain")
         self._reset_button.clicked.connect(self._reset)
         actions.addWidget(self._reset_button)
         self._apply_button = QPushButton("Применить")
-        self._apply_button.setObjectName("primary")
+        action(self._apply_button, "", "primary")
         self._apply_button.clicked.connect(self._apply)
         actions.addWidget(self._apply_button)
         layout.addLayout(actions)
 
-        self.setStyleSheet(STYLESHEET)
-
     def _activate_tab(self, index):
+        for position, symbol in enumerate(("apps", "globe")):
+            color = "#FDBA74" if position == index else "#E4E4E7"
+            self._tabs.setTabIcon(position, icon(symbol, color))
         if index == 1 and self._site_panel._snapshot is None and not self._site_panel.busy:
             self._site_panel._refresh()
 
@@ -385,6 +352,10 @@ class MainWindow(QMainWindow):
         for row, path in enumerate(self._draft):
             for column, content in enumerate((ntpath.basename(path), path)):
                 item = QTableWidgetItem(content)
+                if column == 0:
+                    item.setIcon(icon("apps", "#A1A1AA"))
+                else:
+                    item.setForeground(QColor("#B6B6C0"))
                 item.setToolTip(path)
                 self._table.setItem(row, column, item)
                 if row in selected_rows:
@@ -577,10 +548,9 @@ class SiteSessionWindow(QMainWindow):
     def __init__(self, sites):
         super().__init__()
         self.setWindowTitle("Amnezia Live · Сайты и IP · Сеанс администратора")
-        self.setFont(QFont("Segoe UI", 10))
-        self.resize(940, 675)
+        apply_theme(self)
+        self.resize(980, 714)
         self.setMinimumSize(760, 590)
-        self.setStyleSheet(STYLESHEET)
         self._site_panel = SitePanel(
             sites,
             lambda: False,

@@ -4,7 +4,7 @@ Amnezia Live is an unofficial Windows editor for AmneziaVPN split-tunneling exce
 
 [Русский](README.md) · [Changelog](CHANGELOG.md#english) · [License](LICENSE.txt) · [Third-party notices](docs/THIRD_PARTY.md)
 
-This README describes version 1.4.0 in the source code. Published installers are available on the [Releases page](https://github.com/dialapus/amnezia-live/releases).
+Version **1.4.1** brings a dark theme inspired by AmneziaVPN 5.1.1.10 to both tabs and their dialogs, with updated buttons, switches, and app icon.
 
 ![Sites and IP tab with example entries](docs/sites.png)
 
@@ -14,11 +14,13 @@ The tested configuration is **Windows 11 x64** with **AmneziaVPN 5.1.1.10 x64**,
 
 ## Set up
 
-Download the x64 installer from [Releases](https://github.com/dialapus/amnezia-live/releases) or [build it from source](#build-and-test). The installer is unsigned. Verify its SHA-256 against the build checksum before running it. Run it from the Windows account that will use the editor and approve UAC under that same account. Setup installs the Amnezia Live Routes service, which runs automatically as `LocalSystem`. In version 1.4.0, launch **Amnezia Live** from the **Start** menu. The service handles site route changes without additional UAC prompts.
+Download the x64 installer from [Releases](https://github.com/dialapus/amnezia-live/releases) or [build it from source](#build-and-test). The installer is unsigned. Verify its SHA-256 against the build checksum before running it. Run it from the Windows account that will use the editor and approve UAC under that same account. Setup installs the Amnezia Live Routes service, which runs automatically as `LocalSystem`. Launch **Amnezia Live** from the **Start** menu. The service handles site route changes without additional UAC prompts.
 
-Before upgrading or uninstalling, close the editor in all Windows sessions. If setup detects active temporary Amnezia Live routes, remove the corresponding temporary exclusions or postpone installation until the VPN session ends. To upgrade from 1.3.0, run the 1.4.0 installer over the existing installation. Setup does not restart the PC automatically.
+To upgrade from **1.4.0** or **1.3.0**, run the **1.4.1** installer over the existing installation. Before upgrading or uninstalling, close the installed editor in all Windows sessions. If any temporary Amnezia Live routes are active, remove the corresponding temporary exclusions or wait for the VPN session to end. Approve UAC under the Windows account that was used for the original installation.
 
-To uninstall version 1.4.0, select **Amnezia Live** in **Settings → Apps → Installed apps**. Uninstall requires administrator approval. Your saved AmneziaVPN lists and local history remain. In version 1.3.0, launch `AmneziaLive.exe` from `C:\Program Files\Amnezia Live`. To remove 1.3.0, close the editor and run that version's installer with `--uninstall` from the account used for installation.
+Before replacing files, setup verifies the previous installation's files and checks that the route service belongs to that installation and Windows account. It preserves the existing Start menu shortcut and restarts only the Amnezia Live Routes service.
+
+To uninstall version 1.4.1, select **Amnezia Live** in **Settings → Apps → Installed apps**. Uninstall requires administrator approval. Your saved AmneziaVPN lists and local history remain. In version 1.3.0, launch `AmneziaLive.exe` from `C:\Program Files\Amnezia Live`. To remove 1.3.0, close the editor and run that version's installer with `--uninstall` from the account used for installation.
 
 Select **Обновления** (Updates) to check the latest public GitHub release. The editor compares versions and offers to open the release page when a newer version is available. Download and run the installer manually.
 

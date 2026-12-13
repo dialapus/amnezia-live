@@ -12,6 +12,7 @@ from elevation import worker, SiteSession, open_session, user_fingerprint
 from PySide6.QtCore import QCoreApplication, QTimer
 from routeclient import installed
 from updates import VERSION
+from theme import native_title_bars
 
 
 def main():
@@ -40,6 +41,7 @@ def main():
     app.setApplicationName('Amnezia Live')
     app.setApplicationVersion(VERSION)
     app.setStyle('Fusion')
+    native_title_bars(app)
     app.setWindowIcon(QIcon(str(Path(__file__).with_name('app.ico'))))
     if elevated or check_session:
         editor = SiteSession()

@@ -26,7 +26,8 @@ internal static class Setup
     private const string ServiceExe = ServiceName + ".exe";
     private const string EditorExe = "AmneziaLive.exe";
     private const string SetupExe = "AmneziaLiveSetup.exe";
-    internal const string Version = "1.4.0";
+    internal const string Version = "1.4.1";
+    private const string UpgradeVersion = "1.4.0";
     private const string UninstallParent = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     private const string ManifestName = ".amnezia-live-manifest";
     private const string PayloadName = "AmneziaLive.Payload.zip";
@@ -185,7 +186,10 @@ internal static class Setup
                         using (var integration = new Integration(root, identity))
                         {
                             if (CheckPath(root, true, true))
-                                Upgrade(manager, root, image, payload, integration);
+                            {
+                                using (RegistryKey registration = integration.OpenUpgradeRegistration(true))
+                                    Upgrade(manager, root, image, payload, integration, registration);
+                            }
                             else
                                 Install(manager, root, image, payload, integration);
                             return false;
@@ -431,6 +435,12 @@ internal static class Setup
             }
         }
 
+        internal RegistryKey OpenUpgradeRegistration(bool writable)
+        {
+            using (RegistryKey parent = OpenParent(writable))
+                return parent.OpenSubKey(ServiceName, writable);
+        }
+
         internal void RequireShortcutVacant()
         {
             using (WindowsIdentity.Impersonate(token))
@@ -596,6 +606,29 @@ internal static class Setup
                 throw new SetupException(Result.Conflict, "Запись Amnezia Live в списке приложений Windows не совпадает с установкой.");
         }
 
+        private static string ReadUpgradeValue(RegistryKey key, string name)
+        {
+            string value = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+            if (value == null || key.GetValueKind(name) != RegistryValueKind.String)
+                throw new SetupException(Result.Conflict, "Не совпадает параметр записи Amnezia Live: " + name);
+            return value;
+        }
+
+        internal UpgradeRegistration ReadUpgradeRegistration(RegistryKey key)
+        {
+            var acl = key.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+            if (!IsProtectedRegistration(new RawSecurityDescriptor(acl.GetSecurityDescriptorBinaryForm(), 0)) ||
+                key.SubKeyCount != 0 ||
+                ReadUpgradeValue(key, "OwnerSid") != owner || ReadUpgradeValue(key, "InstallLocation") != root ||
+                ReadUpgradeValue(key, "UninstallString") != command ||
+                ReadUpgradeValue(key, "QuietUninstallString") != command + " --quiet")
+                throw new SetupException(Result.Conflict, "Запись Amnezia Live в списке приложений Windows не совпадает с установкой.");
+
+            return new UpgradeRegistration(ReadUpgradeValue(key, "DisplayVersion"),
+                ReadUpgradeValue(key, "ManifestSha256"), ReadUpgradeValue(key, "UninstallerSha256"),
+                ReadUpgradeValue(key, "ShortcutSha256"));
+        }
+
         internal void VerifyRegistration()
         {
             using (RegistryKey parent = OpenParent(true))
@@ -659,6 +692,81 @@ internal static class Setup
         }
     }
 
+    private static bool IsProtectedRegistration(RawSecurityDescriptor descriptor)
+    {
+        if ((!Administrators.Equals(descriptor.Owner) && !SystemAccount.Equals(descriptor.Owner)) ||
+            descriptor.DiscretionaryAcl == null)
+            return false;
+
+        foreach (GenericAce ace in descriptor.DiscretionaryAcl)
+        {
+            var rule = ace as CommonAce;
+            if (rule == null || rule.IsCallback)
+                return false;
+            if ((rule.AceFlags & AceFlags.InheritOnly) != 0)
+                continue;
+            if (rule.AceQualifier == AceQualifier.AccessDenied)
+                continue;
+            if (rule.AceQualifier != AceQualifier.AccessAllowed)
+                return false;
+            if (Administrators.Equals(rule.SecurityIdentifier) || SystemAccount.Equals(rule.SecurityIdentifier) ||
+                (rule.AccessMask & ~(int)RegistryRights.ReadKey) == 0)
+                continue;
+            // Older setups inherit the Windows Uninstall key ACL, including this
+            // compatibility ACE. The installed files must also be protected and verified.
+            if (rule.AceFlags == AceFlags.Inherited && rule.SecurityIdentifier.Value == "S-1-5-13" &&
+                (rule.AccessMask & ~0x3001F) == 0)
+                continue;
+            return false;
+        }
+        return true;
+    }
+
+    private sealed class UpgradeRegistration
+    {
+        internal readonly string ManifestHash, UninstallerHash, ShortcutHash;
+
+        internal UpgradeRegistration(string version, string manifestHash, string uninstallerHash, string shortcutHash)
+        {
+            if (version != UpgradeVersion || !IsDigest(manifestHash) || !IsDigest(uninstallerHash) ||
+                (shortcutHash != "" && !IsDigest(shortcutHash)))
+                throw new SetupException(Result.Conflict, "Зарегистрированная версия Amnezia Live не подходит для обновления.");
+            ManifestHash = manifestHash;
+            UninstallerHash = uninstallerHash;
+            ShortcutHash = shortcutHash;
+        }
+    }
+
+    private static void CheckFlushResult(int status)
+    {
+        // RegistryKey.Flush on .NET Framework discards the native status code.
+        if (status != 0)
+            throw new SetupException(Result.Files, "Не удалось сохранить запись Amnezia Live: " +
+                new Win32Exception(status).Message);
+    }
+
+    private static void CommitUpgradeRegistration(Action<string, string> write, Action flush, string[] previous,
+        string[] updated, List<string> errors)
+    {
+        string[] names = { "ManifestSha256", "UninstallerSha256", "DisplayVersion" };
+        int index = 0;
+        try
+        {
+            for (; index < names.Length; index++)
+                write(names[index], updated[index]);
+            flush();
+        }
+        catch
+        {
+            // Restore the attempted value as well in case the error followed the write.
+            for (int i = Math.Min(index, names.Length - 1); i >= 0; i--)
+                AttemptRollback(errors, "Не удалось восстановить параметр " + names[i],
+                    () => write(names[i], previous[i]));
+            AttemptRollback(errors, "Не удалось сохранить прежнюю версию записи", flush);
+            throw;
+        }
+    }
+
     private sealed class Inventory
     {
         internal readonly List<string> Files = new List<string>();
@@ -674,19 +782,75 @@ internal static class Setup
         if (new FileInfo(manifest).Length > 1024 * 1024)
             throw new SetupException(Result.Conflict, "Список файлов установленной версии слишком большой.");
         Inventory inventory = ParseInstalled(File.ReadAllLines(manifest, new UTF8Encoding(false, true)), withHashes);
+        VerifyInventory(root, inventory);
+        return inventory;
+    }
+
+    private static void VerifyInventory(string root, Inventory inventory)
+    {
         foreach (string directory in inventory.Directories)
             VerifyManaged(Path.Combine(root, directory), true);
         foreach (string file in inventory.Files)
             VerifyManaged(Path.Combine(root, file), false);
+    }
+
+    private static void VerifyInstalledHashes(string root, Inventory inventory)
+    {
+        foreach (var item in inventory.Hashes)
+        {
+            string path = Path.Combine(root, item.Key);
+            if (HashFile(path) != item.Value)
+                throw new SetupException(Result.Conflict, "Установленный файл изменён: " + path);
+        }
+    }
+
+    private static Inventory ReadRegisteredUpgrade(string root, UpgradeRegistration registration)
+    {
+        VerifyDirectory(root);
+        string manifest = Path.Combine(root, ManifestName);
+        VerifyManaged(manifest, false);
+        Inventory inventory;
+        using (Stream input = File.OpenRead(manifest))
+            inventory = ParseRegisteredManifest(input, registration.ManifestHash);
+        VerifyInventory(root, inventory);
+        VerifyInstalledHashes(root, inventory);
+
+        string uninstaller = Path.Combine(root, SetupExe);
+        VerifyManaged(uninstaller, false);
+        if (HashFile(uninstaller) != registration.UninstallerHash)
+            throw new SetupException(Result.Conflict, "Изменён защищённый файл установки: " + uninstaller);
+        inventory.Files.Add(SetupExe);
         return inventory;
+    }
+
+    private static Inventory ParseRegisteredManifest(Stream input, string digest)
+    {
+        if (input.Length > 1024 * 1024 || Hash(input) != digest)
+            throw new SetupException(Result.Conflict, "Изменён защищённый список файлов установленной версии.");
+        input.Position = 0;
+        var lines = new List<string>();
+        using (var reader = new StreamReader(input, new UTF8Encoding(false, true), true, 4096, true))
+        {
+            string line;
+            while ((line = reader.ReadLine()) != null)
+                lines.Add(line);
+        }
+        return ParseInventory(lines.ToArray(), true);
     }
 
     private static Inventory ParseInstalled(string[] lines, bool withHashes)
     {
+        if (withHashes && (lines.Length == 0 || lines[0] != PayloadDigest.Sha256))
+            throw new SetupException(Result.Conflict, "Список файлов установленной версии повреждён.");
+        return ParseInventory(lines, withHashes);
+    }
+
+    private static Inventory ParseInventory(string[] lines, bool withHashes)
+    {
         var inventory = new Inventory();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (lines.Length < 3 || !IsDigest(lines[0]) || (withHashes && lines[0] != PayloadDigest.Sha256))
+        if (lines.Length < 3 || !IsDigest(lines[0]))
             throw new SetupException(Result.Conflict, "Список файлов установленной версии повреждён.");
 
         for (int i = 1; i < lines.Length; i++)
@@ -1059,11 +1223,12 @@ internal static class Setup
         });
     }
 
-    private static void Upgrade(ServiceHandle manager, string root, string image, Payload payload, Integration integration)
+    private static void Upgrade(ServiceHandle manager, string root, string image, Payload payload, Integration integration,
+        RegistryKey registration)
     {
-        integration.RequireUnregistered();
-        Inventory installed = ReadInstalled(root, false);
-        if (CheckPath(Path.Combine(root, SetupExe), false, true))
+        UpgradeRegistration previous = registration == null ? null : integration.ReadUpgradeRegistration(registration);
+        Inventory installed = previous == null ? ReadInstalled(root, false) : ReadRegisteredUpgrade(root, previous);
+        if (previous == null && CheckPath(Path.Combine(root, SetupExe), false, true))
             throw new SetupException(Result.Conflict, "Адрес встроенного деинсталлятора уже занят.");
         using (ServiceHandle service = OpenService(manager, Native.QueryConfig | Native.Status | Native.Stop | Native.Start, false))
         {
@@ -1085,6 +1250,7 @@ internal static class Setup
             var oldFiles = new List<string>();
             var newFiles = new List<string>();
             var newDirectories = new List<string>();
+            var errors = new List<string>();
             bool restart = QueryStatus(service, Result.Service).State != Native.Stopped;
             bool stopping = false, starting = false;
             try
@@ -1102,12 +1268,23 @@ internal static class Setup
                     staging.Publish(root, newFiles, newDirectories);
                     starting = true;
                     StartService(service);
-                    integration.Register(staging.Root, true);
+                    if (previous == null)
+                        integration.Register(staging.Root, true);
+                    else
+                    {
+                        UpgradeRegistration observed = integration.ReadUpgradeRegistration(registration);
+                        if (observed.ManifestHash != previous.ManifestHash || observed.UninstallerHash != previous.UninstallerHash ||
+                            observed.ShortcutHash != previous.ShortcutHash)
+                            throw new SetupException(Result.Conflict, "Запись Amnezia Live изменилась во время обновления.");
+                        var before = new[] { previous.ManifestHash, previous.UninstallerHash, UpgradeVersion };
+                        var after = new[] { HashFile(Path.Combine(root, ManifestName)), HashFile(Path.Combine(root, SetupExe)), Version };
+                        CommitUpgradeRegistration((name, value) => registration.SetValue(name, value, RegistryValueKind.String),
+                            () => CheckFlushResult(Native.RegFlushKey(registration.Handle)), before, after, errors);
+                    }
                 }
             }
             catch (Exception primary)
             {
-                var errors = new List<string>();
                 bool newServiceStopped = !starting ||
                     AttemptRollback(errors, "Не удалось остановить новую службу", () => StopService(service));
                 if (newServiceStopped)
@@ -1139,12 +1316,7 @@ internal static class Setup
         integration.VerifyRegistration();
         string installedSetup = Path.Combine(root, SetupExe);
         Inventory inventory = ReadInstalled(root, true);
-        foreach (var item in inventory.Hashes)
-        {
-            string path = Path.Combine(root, item.Key);
-            if (HashFile(path) != item.Value)
-                throw new SetupException(Result.Conflict, "Установленный файл изменён: " + path);
-        }
+        VerifyInstalledHashes(root, inventory);
 
         using (ServiceHandle service = OpenService(manager, Native.QueryConfig | Native.Status | Native.Stop | Native.Delete | Native.Start, false))
         {
@@ -1498,6 +1670,9 @@ internal static class Setup
 
         [DllImport("iphlpapi.dll")]
         internal static extern void FreeMibTable(IntPtr table);
+
+        [DllImport("advapi32.dll", ExactSpelling = true)]
+        internal static extern int RegFlushKey(SafeRegistryHandle key);
 
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         internal static extern ServiceHandle OpenSCManager(string machine, string database, uint access);

@@ -8,10 +8,10 @@ def icon():
     target.fill(Qt.transparent)
     p = QPainter(target)
     p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(QColor('#087568'))
-    p.setPen(Qt.NoPen)
+    p.setBrush(QColor('#18181B'))
+    p.setPen(QPen(QColor('#52525B'), 6))
     p.drawRoundedRect(QRectF(5, 5, 246, 246), 55, 55)
-    for y, color in [(66, '#ffffff'), (190, '#9be5ca')]:
+    for y, color in [(66, '#FAFAFA'), (190, '#FDBA74')]:
         pen = QPen(QColor(color), 19, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         p.setPen(pen)
         path = QPainterPath(QPointF(49, 128))

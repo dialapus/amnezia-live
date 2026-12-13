@@ -1,5 +1,5 @@
 #Requires -Version 7.0
-param([string]$Setup = "$PSScriptRoot\..\.build\AmneziaLive-Setup-1.4.0-x64.exe")
+param([string]$Setup = "$PSScriptRoot\..\.build\AmneziaLive-Setup-1.4.1-x64.exe")
 $ErrorActionPreference = 'Stop'
 $framework = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
 $test = Join-Path $PSScriptRoot 'SetupOffline.cs'

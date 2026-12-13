@@ -1,11 +1,14 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 
 internal static class Offline
 {
@@ -47,12 +50,128 @@ internal static class Offline
         }
     }
 
+    private static void Reject(string label, Action action)
+    {
+        try { action(); }
+        catch (TargetInvocationException error)
+        {
+            Assert(error.InnerException.GetType().Name == "SetupException", label);
+            return;
+        }
+        throw new Exception("accepted " + label);
+    }
+
+    private static void CheckUpgradeRegistration()
+    {
+        Call("CheckFlushResult", 0);
+        Reject("native registry flush failure triggers an error", () => Call("CheckFlushResult", 112));
+        var protectedKey = new RawSecurityDescriptor("O:BAG:BAD:AI(A;ID;KR;;;BU)(A;ID;KA;;;BA)(A;ID;KA;;;SY)" +
+            "(A;CIIOID;GA;;;CO)(A;ID;0x3001f;;;S-1-5-13)");
+        Assert((bool)Call("IsProtectedRegistration", protectedKey), "upgrade accepts protected historical HKLM ACL");
+        foreach (string descriptor in new[]
+        {
+            "O:BUG:BAD:(A;;KA;;;BA)", "O:BAG:BAD:(A;;KW;;;BU)", "O:BAG:BAD:(A;;0x3001f;;;S-1-5-13)"
+        })
+            Assert(!(bool)Call("IsProtectedRegistration", new RawSecurityDescriptor(descriptor)),
+                "upgrade rejects untrusted registry owner or write grant " + descriptor);
+
+        var names = new[] { "ManifestSha256", "UninstallerSha256", "DisplayVersion" };
+        var before = new[] { "old-manifest", "old-uninstaller", "1.4.0" };
+        var after = new[] { "new-manifest", "new-uninstaller", "1.4.1" };
+        for (int failAt = 0; failAt <= names.Length; failAt++)
+        {
+            var values = new Dictionary<string, string> { { "ShortcutSha256", "existing" }, { "OtherField", "preserve" } };
+            for (int i = 0; i < names.Length; i++)
+                values.Add(names[i], before[i]);
+            int writes = 0;
+            bool failOnce = true;
+            Action fail = () =>
+            {
+                if (failOnce && writes++ == failAt)
+                {
+                    failOnce = false;
+                    throw new IOException("simulated registration failure");
+                }
+            };
+            var errors = new List<string>();
+            try
+            {
+                Call("CommitUpgradeRegistration", new Action<string, string>((name, value) =>
+                {
+                    values[name] = value;
+                    fail();
+                }), fail, before, after, errors);
+                throw new Exception("simulated write unexpectedly succeeded");
+            }
+            catch (TargetInvocationException error)
+            {
+                Assert(error.InnerException is IOException && errors.Count == 0 &&
+                    values[names[0]] == before[0] && values[names[1]] == before[1] && values[names[2]] == before[2] &&
+                    values["ShortcutSha256"] == "existing" && values["OtherField"] == "preserve",
+                    "registry rollback restores all prior values after failure at operation " + (failAt + 1));
+            }
+        }
+
+        var written = new List<string>();
+        var rollbackErrors = new List<string>();
+        try
+        {
+            Call("CommitUpgradeRegistration", new Action<string, string>((name, value) =>
+            {
+                written.Add(value);
+                if (value == after[2] || value == before[1])
+                    throw new IOException("simulated registration failure");
+            }), new Action(() => { }), before, after, rollbackErrors);
+            throw new Exception("simulated write unexpectedly succeeded");
+        }
+        catch (TargetInvocationException error)
+        {
+            Assert(error.InnerException is IOException && rollbackErrors.Count == 1 && written.Contains(before[0]),
+                "registration rollback reports blocked writes and still attempts remaining values");
+        }
+    }
+
+    private static void CheckInstalledFileHashes(string scratch, string[] lines)
+    {
+        string root = Path.Combine(scratch, "prior-hash-check");
+        Directory.CreateDirectory(Path.Combine(root, "_internal"));
+        var manifest = (string[])lines.Clone();
+        var files = new[] { "AmneziaLive.exe", "AmneziaLiveRoutes.exe", @"_internal\conf.dll" };
+        try
+        {
+            for (int i = 0; i < files.Length; i++)
+            {
+                string path = Path.Combine(root, files[i]);
+                File.WriteAllText(path, files[i]);
+                manifest[i + 3] = files[i] + "\t" + (string)Call("HashFile", path);
+            }
+            using (var source = new MemoryStream(Encoding.UTF8.GetBytes(String.Join("\r\n", manifest))))
+            {
+                string digest = (string)Call("Hash", source);
+                source.Position = 0;
+                object inventory = Call("ParseRegisteredManifest", source, digest);
+                Call("VerifyInstalledHashes", root, inventory);
+                Assert(true, "registered upgrade validates unchanged files");
+                File.WriteAllText(Path.Combine(root, files[2]), "changed");
+                Reject("registered upgrade detects a modified file despite a matching manifest",
+                    () => Call("VerifyInstalledHashes", root, inventory));
+            }
+        }
+        finally
+        {
+            foreach (string file in files)
+                File.Delete(Path.Combine(root, file));
+            Directory.Delete(Path.Combine(root, "_internal"));
+            Directory.Delete(root);
+        }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
         binary = Assembly.LoadFile(Path.GetFullPath(args[0]));
         setup = binary.GetType("Setup", true);
-        Assert(binary.GetName().Version.ToString() == "1.4.0.0", "setup release metadata");
+        Assert(binary.GetName().Version.ToString() == "1.4.1.0", "setup release metadata");
         var companion = Assembly.Load(Read(binary.GetManifestResourceStream("AmneziaLive.Uninstall.exe")));
         Assert(companion.GetName().Version == binary.GetName().Version &&
             companion.GetManifestResourceNames().Length == 0 &&
@@ -81,6 +200,31 @@ internal static class Offline
             "1.4 inventory binds the installed file list to per-file SHA256 values");
         Invalid("1.4 inventory rejects invalid file digest", new[] { digest, install[1], install[2], install[3], install[4], old[3] + "\tBAD" }, true);
         Invalid("1.4 inventory rejects a different release digest", new[] { fakeHash, install[1], install[2], install[3], install[4], install[5] }, true);
+        var priorManifest = new[] { fakeHash, install[1], install[2], install[3], install[4], install[5] };
+        using (var prior = new MemoryStream(Encoding.UTF8.GetBytes(String.Join("\r\n", priorManifest))))
+        {
+            string priorDigest = (string)Call("Hash", prior);
+            prior.Position = 0;
+            Assert(Call("ParseRegisteredManifest", prior, priorDigest) != null,
+                "upgrade accepts the old payload digest only with the exact registered manifest hash");
+            prior.Position = 0;
+            Reject("upgrade rejects a mismatched registered manifest hash", () => Call("ParseRegisteredManifest", prior, digest));
+        }
+        using (var malformed = new MemoryStream(Encoding.UTF8.GetBytes(String.Join("\r\n", old))))
+        {
+            string malformedDigest = (string)Call("Hash", malformed);
+            malformed.Position = 0;
+            Reject("upgrade requires per-file hashes even when the manifest matches registration",
+                () => Call("ParseRegisteredManifest", malformed, malformedDigest));
+        }
+        var registration = setup.GetNestedType("UpgradeRegistration", BindingFlags.NonPublic);
+        Assert(Activator.CreateInstance(registration, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, new object[] { "1.4.0", fakeHash, digest, "" }, null) != null, "upgrade admits a valid 1.4.0 record");
+        foreach (string version in new[] { "1.3.0", "1.4.1", "1.4.2" })
+            Reject("registered upgrade rejects " + version, () => Activator.CreateInstance(registration,
+                BindingFlags.NonPublic | BindingFlags.Instance, null, new object[] { version, fakeHash, digest, "" }, null));
+        CheckUpgradeRegistration();
+        CheckInstalledFileHashes(args[1], priorManifest);
         var source = Path.Combine(args[1], "guard-source");
         var destination = Path.Combine(args[1], "guard-destination");
         File.WriteAllText(source, "test");

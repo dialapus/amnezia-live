@@ -3,7 +3,7 @@ import re
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 
-VERSION = '1.4.0'
+VERSION = '1.4.1'
 RELEASES = 'https://github.com/dialapus/amnezia-live/releases'
 LATEST = RELEASES + '/latest'
 

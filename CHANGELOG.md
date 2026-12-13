@@ -2,6 +2,11 @@
 
 [Документация](README.md) · [English](#english)
 
+## 1.4.1
+
+- Обе вкладки и диалоги истории, проверки DNS и выбора запущенных программ используют общую тёмную тему по мотивам AmneziaVPN 5.1.1.10. Обновлены кнопки, переключатели, индикатор подключения и значок приложения.
+- Установщик обновляет 1.4.0 и 1.3.0 на месте. Он проверяет файлы прежней версии и принадлежность службы, сохраняет существующий ярлык в меню «Пуск» и перезапускает только Amnezia Live Routes. Перед обновлением закройте установленный редактор во всех сеансах Windows, дождитесь завершения временных маршрутов и подтвердите UAC под учётной записью прежней установки.
+
 ## 1.4.0
 
 - Вкладка «Сайты и IP» показывает выбранный Windows маршрут для сохранённых IPv4-адресов и обновляет статус примерно каждые 10 секунд. Доступность сайта можно проверить отдельным соединением.
@@ -23,6 +28,11 @@
 Проверенная конфигурация — Windows 11 x64, AmneziaVPN 5.1.1.10 x64, активный туннель AmneziaWG, режим «Напрямую» для выбранного списка и один основной адаптер Wi-Fi или Ethernet. Интерфейс на русском языке.
 
 ## English
+
+### 1.4.1
+
+- Both tabs and the history, DNS and running-app picker dialogs share a dark theme inspired by AmneziaVPN 5.1.1.10, with updated buttons, switches, connection indicator, and app icon.
+- Setup upgrades 1.4.0 and 1.3.0 in place. It verifies the old files and service ownership, preserves the existing Start menu shortcut, and restarts only Amnezia Live Routes. Close the installed editor in all Windows sessions, wait for temporary routes to expire, and approve UAC under the account used for the original installation.
 
 ### 1.4.0
 

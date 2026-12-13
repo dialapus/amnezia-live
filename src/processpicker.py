@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
 )
 
 from applist import validate_paths
+from livecontrols import icon
+from theme import action, table_style
 
 
 def _path_key(path):
@@ -69,7 +71,7 @@ class _ProcessPicker(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle('Запущенные приложения')
-        self.resize(690, 465)
+        self.resize(760, 505)
         self.setMinimumSize(490, 340)
         self.paths = []
 
@@ -93,12 +95,14 @@ class _ProcessPicker(QDialog):
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
         self._search = QLineEdit()
+        self._search.addAction(icon("search", "#A1A1AA"), QLineEdit.LeadingPosition)
         self._search.setPlaceholderText('Поиск по имени или пути')
         self._search.setAccessibleName('Поиск по имени или пути')
         self._search.setClearButtonEnabled(True)
         self._search.textChanged.connect(self._filter)
         toolbar.addWidget(self._search, 1)
         refresh = QPushButton('Обновить')
+        action(refresh, "refresh")
         refresh.setAutoDefault(False)
         refresh.clicked.connect(self._refresh)
         toolbar.addWidget(refresh)
@@ -107,7 +111,7 @@ class _ProcessPicker(QDialog):
         card = QFrame()
         card.setObjectName('applications')
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.setContentsMargins(8, 8, 8, 10)
         self._table = QTableWidget(0, 2)
         self._table.setHorizontalHeaderLabels(['Приложение', 'Путь к файлу'])
         self._table.setAccessibleName('Список запущенных приложений')
@@ -117,10 +121,10 @@ class _ProcessPicker(QDialog):
         self._table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self._table.setShowGrid(False)
         self._table.verticalHeader().hide()
-        self._table.verticalHeader().setDefaultSectionSize(32)
+        table_style(self._table)
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        header.resizeSection(0, 165)
+        header.resizeSection(0, 210)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self._table.itemSelectionChanged.connect(self._update_selection)
         self._table.cellDoubleClicked.connect(self._accept_row)
@@ -165,6 +169,7 @@ class _ProcessPicker(QDialog):
             self._table.setRowCount(len(apps))
             for row, (name, path) in enumerate(apps):
                 name_item = QTableWidgetItem(name)
+                name_item.setIcon(icon("apps", "#A1A1AA"))
                 name_item.setToolTip(name)
                 self._table.setItem(row, 0, name_item)
                 path_item = QTableWidgetItem(path)

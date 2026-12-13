@@ -4,6 +4,9 @@ from unittest.mock import patch
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 from site_ui_smoke import FakeSites, FakeBackend, IsolatedSettings, open_window, QApplication
 from ui_smoke import THIRD
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from livecontrols import Switch, icon
 import window
 
 
@@ -81,6 +84,35 @@ class Features(IsolatedSettings):
         self.assertIn('DNS 3', self.window._tabs.tabText(1))
         panel._clear_dns_pending()
         self.assertNotIn('DNS', self.window._tabs.tabText(1))
+
+    def test_switches_preserve_keyboard_and_click_behavior(self):
+        switch = self.window._hotkey
+        self.assertIsInstance(switch, Switch)
+        self.assertIsInstance(self.window._site_panel._dns_watch, Switch)
+        with patch.object(window.processpicker, 'ActiveAppShortcut') as shortcut:
+            QTest.keyClick(switch, Qt.Key_Space)
+            self.assertTrue(switch.isChecked())
+            shortcut.return_value.enable.assert_called_once()
+            QTest.mouseClick(switch, Qt.LeftButton)
+            self.assertFalse(switch.isChecked())
+            shortcut.return_value.disable.assert_called_once()
+            switch.setDisabled(True)
+            QTest.keyClick(switch, Qt.Key_Space)
+            self.assertFalse(switch.isChecked())
+
+    def test_scaled_icons_and_small_window(self):
+        for symbol in ('shield', 'search', 'apps', 'globe', 'trash', 'history', 'refresh'):
+            pixmap = icon(symbol).pixmap(self.window._tabs.iconSize(), 2.0)
+            self.assertFalse(pixmap.isNull())
+            self.assertEqual(pixmap.width(), 40)
+        self.window.resize(self.window.minimumSize())
+        for tab, panel in enumerate((self.window, self.window._site_panel)):
+            self.window._tabs.setCurrentIndex(tab)
+            QApplication.processEvents()
+            self.assertGreaterEqual(panel._table.viewport().height(), panel._table.rowHeight(0))
+            self.assertTrue(panel._apply_button.isVisible())
+            self.assertFalse(panel._apply_button.geometry().intersects(panel._reset_button.geometry()))
+            self.assertFalse(self.window.grab().isNull())
 
 
 if __name__ == '__main__':

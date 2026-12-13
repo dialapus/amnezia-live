@@ -7,7 +7,6 @@ from PySide6.QtCore import QSettings, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
@@ -29,9 +28,11 @@ from PySide6.QtWidgets import (
 
 from dnsrefresh import BATCH_SIZE, DNSChange, DNSScan, domain_keys, shared_addresses
 from sites import targets
+from livecontrols import Switch, icon
+from theme import ConnectionLabel, action, notice, table_style
 
 
-ROUTE_COLORS = {"ok": "#087568", "error": "#ac3c37", "unknown": "#6d8082"}
+ROUTE_COLORS = {"ok": "#4ADE80", "error": "#F87171", "unknown": "#A1A1AA"}
 UNKNOWN_ROUTE = ("unknown", "Не подтверждён", "Для этой записи нет подтверждения маршрута.")
 DNS_INTERVAL_MS = 300_000
 DNS_RESULT_SECONDS = 600
@@ -120,12 +121,15 @@ class SitePanel(QWidget):
 
         self.setObjectName("siteContent")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(12)
+        if session_notice:
+            layout.setContentsMargins(24, 14, 24, 20)
+        else:
+            layout.setContentsMargins(0, 18, 0, 0)
+        layout.setSpacing(10)
 
         heading = QHBoxLayout()
         heading.addWidget(_label("Сайты и IP напрямую", "title"), 1)
-        self._connection = _label("Проверка подключения", "connection")
+        self._connection = ConnectionLabel()
         heading.addWidget(self._connection)
         layout.addLayout(heading)
 
@@ -134,18 +138,18 @@ class SitePanel(QWidget):
         layout.addWidget(intro)
 
         if session_notice:
-            notice = _label(session_notice, "notes")
-            notice.setWordWrap(True)
-            layout.addWidget(notice)
+            layout.addWidget(notice(session_notice))
 
         entry = QHBoxLayout()
         self._entry = QLineEdit()
+        self._entry.addAction(icon("globe", "#A1A1AA"), QLineEdit.LeadingPosition)
         self._entry.setPlaceholderText("Домен, ссылка или публичный IPv4")
         self._entry.setAccessibleName("URL, домен или IPv4-адрес")
         self._entry.textChanged.connect(self._update_controls)
         self._entry.returnPressed.connect(self._resolve_entry)
         entry.addWidget(self._entry, 1)
         self._add_button = QPushButton("Добавить / обновить DNS")
+        action(self._add_button, "plus")
         self._add_button.clicked.connect(self._resolve_entry)
         entry.addWidget(self._add_button)
         layout.addLayout(entry)
@@ -153,19 +157,22 @@ class SitePanel(QWidget):
         card = QFrame()
         card.setObjectName("siteList")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.setContentsMargins(8, 0, 8, 10)
         card_layout.setSpacing(0)
 
         tools = QHBoxLayout()
-        tools.setContentsMargins(12, 10, 12, 10)
+        tools.setContentsMargins(4, 12, 8, 6)
         tools.setSpacing(8)
         self._search = QLineEdit()
+        self._search.addAction(icon("search", "#A1A1AA"), QLineEdit.LeadingPosition)
         self._search.setPlaceholderText("Поиск по домену или IP")
         self._search.setAccessibleName("Поиск среди исключений")
         self._search.setClearButtonEnabled(True)
         self._search.textChanged.connect(lambda: self._render())
         tools.addWidget(self._search, 1)
-        self._remove_button = QPushButton("Удалить выбранные")
+        self._remove_button = QPushButton("Удалить")
+        action(self._remove_button, "trash", "danger")
+        self._remove_button.setAccessibleName("Удалить выбранные сайты и IP")
         self._remove_button.clicked.connect(self._remove_selected)
         tools.addWidget(self._remove_button)
         self._count = _label("", "secondary")
@@ -180,12 +187,12 @@ class SitePanel(QWidget):
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setShowGrid(False)
         self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(32)
+        table_style(self._table)
         header = self._table.horizontalHeader()
-        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        header.resizeSection(0, 174)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.resizeSection(0, 232)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        header.resizeSection(1, 104)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self._table.itemSelectionChanged.connect(self._update_controls)
@@ -200,12 +207,13 @@ class SitePanel(QWidget):
 
         dns_tools = QHBoxLayout()
         dns_tools.setSpacing(8)
-        self._dns_watch = QCheckBox("Следить за DNS")
+        self._dns_watch = Switch("Следить за DNS")
         self._dns_watch.setToolTip("Проверять сохранённые домены каждые пять минут, пока приложение открыто.")
         self._dns_watch.setChecked(self._dns_settings.value("sites/watchDns", False, type=bool))
         self._dns_watch.clicked.connect(self._toggle_dns_watch)
         dns_tools.addWidget(self._dns_watch)
         self._dns_button = QPushButton("Проверить DNS")
+        action(self._dns_button, "dns", "accent")
         self._dns_button.clicked.connect(self._dns_clicked)
         dns_tools.addWidget(self._dns_button)
         self._dns_info = _label("", "secondary")
@@ -213,14 +221,12 @@ class SitePanel(QWidget):
         dns_tools.addWidget(self._dns_info, 1)
         layout.addLayout(dns_tools)
 
-        notes = _label("Для доменов сохраняются IPv4-адреса. Общий IP может влиять на доступ к нескольким сайтам.", "notes")
-        notes.setWordWrap(True)
-        layout.addWidget(notes)
+        layout.addWidget(notice("Для доменов сохраняются IPv4-адреса. Исключение действует на все сайты с тем же IP."))
 
         self._status = _label("", "status")
         self._status.setWordWrap(True)
         self._status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._status.setMinimumHeight(36)
+        self._status.setMinimumHeight(22)
         layout.addWidget(self._status)
         self._progress = QProgressBar()
         self._progress.setAccessibleName("Выполнение операции")
@@ -233,20 +239,23 @@ class SitePanel(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         self._refresh_button = QPushButton("Обновить")
+        action(self._refresh_button, "refresh", "plain")
         self._refresh_button.clicked.connect(self._refresh)
         actions.addWidget(self._refresh_button)
         self._session_button = None
         if self._open_session is not None:
             self._session_button = QPushButton("Один UAC на сеанс")
+            action(self._session_button, "shield")
             self._session_button.setToolTip("Открыть отдельное окно для сайтов и IP с правами администратора.")
             self._session_button.clicked.connect(self._launch_session)
             actions.addWidget(self._session_button)
         actions.addStretch()
         self._reset_button = QPushButton("Отменить изменения")
+        action(self._reset_button, "", "plain")
         self._reset_button.clicked.connect(self._reset)
         actions.addWidget(self._reset_button)
         self._apply_button = QPushButton("Применить")
-        self._apply_button.setObjectName("primary")
+        action(self._apply_button, "", "primary")
         self._apply_button.clicked.connect(self._apply)
         actions.addWidget(self._apply_button)
         layout.addLayout(actions)
@@ -321,6 +330,11 @@ class SitePanel(QWidget):
         for row, (key, kind, addresses) in enumerate(rows):
             for column, content in enumerate((key, kind, addresses or "—")):
                 item = QTableWidgetItem(content)
+                if column == 0:
+                    symbol = {"Домен": "globe", "IPv4": "ip", "Подсеть": "network"}[kind]
+                    item.setIcon(icon(symbol, "#A1A1AA"))
+                else:
+                    item.setForeground(QColor("#B6B6C0"))
                 tooltip = content
                 if kind == "Подсеть" and column == 1:
                     tooltip = "Сохранённая подсеть защищена."
@@ -353,6 +367,7 @@ class SitePanel(QWidget):
                 route = ("unknown", "Черновик", "Сначала примените изменения для этой записи.")
         level, label, detail = route
         item.setText(label)
+        item.setForeground(QColor(ROUTE_COLORS.get(level, ROUTE_COLORS["unknown"])))
         item.setIcon(self._route_icons.get(level, self._route_icons["unknown"]))
         item.setToolTip(detail or label)
 
@@ -484,8 +499,11 @@ class SitePanel(QWidget):
         dialog = QDialog(self)
         self._dns_dialog = dialog
         dialog.setWindowTitle("Изменения DNS")
-        dialog.resize(640, 355)
+        dialog.resize(760, 445)
         layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(12)
+        layout.addWidget(_label("Изменения DNS", "title"))
         intro = _label("Выберите домены. Проверьте добавляемые и удаляемые IPv4 перед переносом в черновик.",
                        "secondary")
         intro.setWordWrap(True)
