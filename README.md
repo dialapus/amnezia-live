@@ -1,48 +1,54 @@
 # Amnezia Live
 
-Amnezia Live is an unofficial Windows editor for AmneziaVPN split-tunneling exceptions. Edit which apps and IPv4 destinations connect directly while AmneziaWG stays connected. Changes apply to new connections.
+**Добавляйте и удаляйте приложения, сайты и IPv4-адреса в исключениях AmneziaVPN без переподключения VPN.** Amnezia Live — неофициальный редактор для Windows. Изменения действуют для новых соединений.
 
-[Русский](README.ru.md) · [Changelog](CHANGELOG.md) · [License](LICENSE.txt) · [Third-party notices](docs/THIRD_PARTY.md)
+[Установка](#установка-и-запуск) · [Как изменить исключения](#как-изменить-исключения) · [История изменений](CHANGELOG.md) · [English](README.en.md)
 
-![Portable Sites and IP editor with example domains and addresses](docs/sites.png)
+![Вкладка «Сайты и IP» переносимой версии с демонстрационными доменами и адресами](docs/sites.png)
 
-## Compatibility
+## Совместимость
 
-The tested configuration is **Windows 11 x64** with **AmneziaVPN 5.1.1.10 x64**, an active **AmneziaWG** tunnel, and one primary Wi-Fi or Ethernet adapter. The editor checks the AmneziaVPN client, service, and driver builds and blocks edits when they differ from the expected builds. In AmneziaVPN, enable split tunneling in **Direct** mode for the list you want to edit. The Amnezia Live interface is currently in Russian.
+Проверенная конфигурация — **Windows 11 x64** с **AmneziaVPN 5.1.1.10 x64**, активным туннелем **AmneziaWG** и одним основным адаптером Wi-Fi или Ethernet. Редактор сверяет сборки клиента, службы и драйвера AmneziaVPN и блокирует правки при несовпадении. В AmneziaVPN включите раздельное туннелирование в режиме **«Напрямую»** для списка, который хотите изменить.
 
-## Set up
+## Установка и запуск
 
-Download `AmneziaLive-Setup-1.3.0-x64.exe` from **Releases** on GitHub. The installer is unsigned. Run it from the Windows account that will use the editor and approve UAC under that same account. Setup installs the Amnezia Live Routes service, which runs automatically as `LocalSystem`. After setup, launch `AmneziaLive.exe` from `C:\Program Files\Amnezia Live` normally. The service handles site route changes without additional UAC prompts.
+1. Скачайте `AmneziaLive-Setup-1.3.0-x64.exe` из раздела **Releases** на GitHub. Установщик без цифровой подписи, поэтому перед запуском сверьте SHA-256 с указанной в релизе контрольной суммой.
+2. Запустите установщик и один раз подтвердите запрос Windows (UAC) под той же учётной записью, в которой будете пользоваться редактором. Установщик зарегистрирует службу Amnezia Live Routes с автоматическим запуском от `LocalSystem`.
+3. Запустите `C:\Program Files\Amnezia Live\AmneziaLive.exe` обычным способом. Для изменения исключений повторное подтверждение UAC не требуется.
 
-To uninstall, close the editor and run the **same installer** with `--uninstall` from that account. This requires administrator approval and removes the service and its temporary rules. Your saved AmneziaVPN lists and local backups remain.
+Чтобы удалить приложение, закройте редактор и запустите **тот же установщик** с параметром `--uninstall` из той же учётной записи. Для удаления нужны права администратора. Установщик удалит службу и её временные правила. Списки AmneziaVPN и локальные резервные копии сохранятся.
 
-For portable use, [build the app](#build-and-test), keep the entire `.build\release\AmneziaLive` folder together, and run `AmneziaLive.exe` alongside `_internal`. Portable site route changes prompt for UAC. To make several site edits with one prompt, open **Один UAC на сеанс** (one UAC prompt per session) before editing or launch the portable app with `--sites-session`. Close the administrator session window when finished. Applied rules can remain active until you remove them or the VPN session changes. App edits use the AmneziaVPN service without a UAC prompt in either mode.
+### Переносимая версия
 
-## Edit exceptions
+[Соберите приложение](#сборка-и-тесты), сохраните папку `.build\release\AmneziaLive` целиком и запустите `AmneziaLive.exe` рядом с `_internal`. При изменении маршрутов сайтов переносимая версия запрашивает UAC. Чтобы подтвердить несколько правок одним запросом, перед началом нажмите **«Один UAC на сеанс»** или запустите переносимую версию с `--sites-session`. Закончив работу, закройте окно сеанса администратора. Уже применённые правила могут действовать до удаления записей или смены VPN-сеанса. Правки списка приложений в обоих вариантах выполняются через службу AmneziaVPN без запроса UAC.
 
-1. Keep AmneziaWG connected. Open **Приложения** (Apps) or **Сайты и IP** (Sites and IP).
-2. In Apps, add a local `.exe` on NTFS or remove an existing entry. Keep at least one app in the list. In Sites and IP, add an HTTP(S) URL, an exact domain, or a public IPv4 address. Add subdomains individually. Existing subnet entries are read-only.
-3. Select **Применить** (Apply) to save and apply changes for the current tab. Check with a new connection. Restart the affected app if it keeps using an existing connection.
+## Как изменить исключения
 
-For domain entries, Amnezia Live takes the hostname and saves the system DNS result for public IPv4 addresses at the time of the edit. Add the domain again to refresh DNS. URL paths and ports do not limit the route. IPv6 connections and connections to different addresses may still use the VPN.
+1. Оставьте AmneziaWG подключённым. Откройте **«Приложения»** или **«Сайты и IP»**.
+2. На вкладке приложений добавьте локальный `.exe` на диске с NTFS или удалите запись. Оставьте хотя бы одно приложение в списке. На вкладке сайтов добавьте ссылку HTTP(S), точное имя домена или публичный IPv4-адрес. Поддомены добавляйте отдельно. Существующие подсети доступны только для просмотра.
+3. Нажмите **«Применить»**, чтобы сохранить и применить правки на текущей вкладке. Проверьте результат на новом соединении. Перезапустите нужное приложение, если оно продолжает использовать старое соединение.
 
-**A direct IPv4 route applies to every app and site using that address.** Services reached directly can see your regular public IP address. Remove the relevant entries and apply to undo an exception. A shared IP stays direct if another entry still uses it.
+Из ссылки редактор берёт имя хоста и сохраняет публичные IPv4-адреса из ответа системного DNS на момент правки. Чтобы обновить адреса, добавьте домен повторно. Путь и порт из ссылки не ограничивают маршрут. Соединения по IPv6 и соединения с другими адресами могут по-прежнему идти через VPN.
 
-Changes are saved to the current Windows account's AmneziaVPN lists. One previous version of each edited list is kept in `%LOCALAPPDATA%\AmneziaLive`. AmneziaVPN may display a cached list until it restarts. Refresh the editor and check new connections after changing networks or reconnecting the VPN.
+**Прямой маршрут IPv4 действует для всех программ и сайтов на этом адресе.** При прямом соединении сервис может увидеть ваш обычный публичный IP. Чтобы отменить исключение, удалите нужные записи и примените изменения. Общий IP останется в списке прямых маршрутов, пока его использует другая запись.
 
-## Build and test
+Правки сохраняются в списках AmneziaVPN для текущей учётной записи Windows. По одной предыдущей версии каждого изменённого списка хранится в `%LOCALAPPDATA%\AmneziaLive`. AmneziaVPN может показывать старый список до перезапуска клиента. После смены сети или переподключения VPN обновите данные в редакторе и проверьте новые соединения.
 
-Use Windows x64, PowerShell 7, and Python 3.12 x64 on `PATH`. Run these commands from the project root.
+## Сборка и тесты
+
+Понадобятся Windows x64, PowerShell 7 и Python 3.12 x64 в `PATH`. Выполните команды в корне проекта.
 
 ```powershell
 .\Build.ps1
 .\Test.ps1
 ```
 
-`Build.ps1` installs pinned dependencies into `.build\venv`, runs the tests, and builds the portable folder at `.build\release\AmneziaLive`. `Test.ps1` runs Python tests and offscreen UI checks using the prepared virtual environment.
+`Build.ps1` устанавливает зависимости фиксированных версий в `.build\venv`, запускает тесты и собирает переносимую версию в `.build\release\AmneziaLive`. `Test.ps1` запускает тесты Python и проверки интерфейса без вывода окон, используя подготовленное окружение.
 
-For the installer, also install the Visual C++ x64 build tools, Windows SDK, and x64 .NET Framework 4.x C# compiler. Run `.\Package.ps1` to build and test the app and native service and write `.build\AmneziaLive-Setup-1.3.0-x64.exe`.
+Для сборки установщика также нужны инструменты сборки Visual C++ x64, Windows SDK и компилятор C# из .NET Framework 4.x для x64. Команда `.\Package.ps1` собирает и тестирует приложение и службу и создаёт `.build\AmneziaLive-Setup-1.3.0-x64.exe`.
 
-## Attribution and license
+## Авторство и лицензия
 
-Amnezia Live is an independent project and is unaffiliated with the AmneziaVPN team. The [Qt Remote Objects IPC interface](src/ipc_interface.rep) comes from the upstream AmneziaVPN 5.1.1.10 source. Amnezia Live is distributed under the [GNU General Public License, version 3](LICENSE.txt).
+Amnezia Live — независимый проект, который не связан с командой AmneziaVPN. [Интерфейс IPC для Qt Remote Objects](src/ipc_interface.rep) взят из исходного кода AmneziaVPN версии 5.1.1.10. Amnezia Live распространяется по лицензии [GNU GPL версии 3](LICENSE.txt).
+
+[Сторонние компоненты и их лицензии](docs/THIRD_PARTY.md)

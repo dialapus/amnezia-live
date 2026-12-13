@@ -10,7 +10,7 @@ try {
     $dir = Join-Path $PSScriptRoot '.build'
     $stage = Join-Path $dir ('package-' + [guid]::NewGuid().ToString('N'))
     Copy-Item -LiteralPath "$dir\release\AmneziaLive" -Destination $stage -Recurse
-    Copy-Item "$dir\native\AmneziaLiveRoutes.exe",README.md,README.ru.md,CHANGELOG.md,LICENSE.txt -Destination $stage
+    Copy-Item "$dir\native\AmneziaLiveRoutes.exe",README.md,README.en.md,CHANGELOG.md,LICENSE.txt -Destination $stage
     Copy-Item -LiteralPath 'docs' -Destination $stage -Recurse
     New-Item -Path "$stage\src" -ItemType Directory | Out-Null
     Copy-Item -LiteralPath 'src\ipc_interface.rep' -Destination "$stage\src"
